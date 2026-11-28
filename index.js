@@ -34,7 +34,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.1.4'; // keep in sync with manifest.json
+const VERSION = '2.1.5'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 
@@ -725,6 +725,7 @@ function failText(e, range) {
 let busy = null;          // Promise of the running summarization
 let cancelRequested = false;
 let lastInjection = null; // what the last generation received (for the preview)
+let marksFor = null;       // the lastInjection the library's "sent last" marks were drawn from
 let autoPausedUntil = 0;  // chat length; auto-summary waits after a failure
 let blockedChunk = null;  // { chatId, start, end }: the chunk a content filter keeps stopping
 
@@ -1631,7 +1632,7 @@ async function selectRecall(st, queryText) {
     const s = settings();
     const pool = st.memories.filter(m => String(m.text ?? '').trim());
     const why = new Map();
-    const result = { picked: [], arcs: [], tokens: 0, why, pinnedTokens: 0, budget: wordBudget().recall };
+    const result = { picked: [], arcs: [], arcSkipped: [], tokens: 0, why, pinnedTokens: 0, budget: wordBudget().recall };
     if (!pool.length) return result;
 
     const latest = latestOf(pool);
@@ -1686,10 +1687,19 @@ async function selectRecall(st, queryText) {
                 n++;
             }
         }
+        // Thai runs 3-5 tokens a word, so an arc the model wrote a little long can pass
+        // its slot: the best match still goes in up to twice its slot (it would otherwise
+        // never be recalled at all); the rest must fit, and what is left out is reported
         let arcTokens = 0;
+        let best = true;
         for (const a of pickA.values()) {
             const t = await countTokens(memoryBlock(a));
-            if (!a.pinned && arcTokens + t > plan.recall) continue;
+            const room = best && !a.pinned ? Math.max(plan.recall, 2 * plan.slot) : plan.recall;
+            if (!a.pinned) best = false;
+            if (!a.pinned && arcTokens + t > room) {
+                result.arcSkipped.push({ id: a.id, title: a.title, tokens: t, room: Math.max(0, room - arcTokens) });
+                continue;
+            }
             result.arcs.push(a);
             arcTokens += t;
             if (a.pinned) result.pinnedTokens += t;
@@ -1812,7 +1822,7 @@ async function intercept(chat, _contextSize, _abort, type) {
     // 3. recall
     const recent = full.filter(m => !m.is_system).slice(-Math.max(1, s.queryDepth));
     const query = recent.map(m => cleanText(m.mes, 4000)).join('\n');
-    const { picked, arcs, why, pinnedTokens, budget } = await selectRecall(st, query);
+    const { picked, arcs, arcSkipped, why, pinnedTokens, budget } = await selectRecall(st, query);
     let recallText = '';
     if (picked.length || arcs.length) {
         recallText = String(s.recallTemplate || '{{memories}}').replaceAll('{{memories}}', recallLines(st, picked, arcs));
@@ -1835,6 +1845,8 @@ async function intercept(chat, _contextSize, _abort, type) {
             ...arcs.map(a => ({ id: a.id, title: a.title, why: why.get(a.id) ?? [], arc: true })),
             ...picked.map(m => ({ id: m.id, title: m.title, why: why.get(m.id) ?? [] })),
         ],
+        // arcs that matched but did not fit their budget (shown in the library and "sent last")
+        arcSkipped: arcSkipped.map(a => ({ ...a, why: why.get(a.id) ?? [] })),
     };
     if (lastInjection.trimmedTokens === null) {
         const li = lastInjection;
@@ -2943,7 +2955,8 @@ function refreshUi() {
         if (busy) status += ' · <i class="fa-solid fa-spinner fa-spin"></i> กำลังทำงาน';
         if (lastInjection) {
             const nArc = lastInjection.picked.filter(p => p.arc).length;
-            status += `<br>ครั้งล่าสุด: ส่งเรื่องย่อ ${lastInjection.overviewTokens} + ${nArc ? `ภาค ${nArc} + ` : ''}ความจำ ${lastInjection.picked.length - nArc} ก้อน ${lastInjection.recallTokens} โทเคน`;
+            const nSkip = lastInjection.arcSkipped?.length ?? 0;
+            status += `<br>ครั้งล่าสุด: ส่งเรื่องย่อ ${lastInjection.overviewTokens} + ${nArc ? `ภาค ${nArc} + ` : ''}ความจำ ${lastInjection.picked.length - nArc} ก้อน ${lastInjection.recallTokens} โทเคน${nSkip ? ` · ภาคที่เกี่ยวข้องแต่ยาวเกินงบ ${nSkip} ภาค (ดูใน "ส่งล่าสุด")` : ''}`;
             if (lastInjection.trimmed) status += ` · ไม่ส่งข้อความเก่า ${lastInjection.trimmed} ข้อความ (ประหยัด ${lastInjection.trimmedTokens === null ? 'กำลังนับ…' : `~${lastInjection.trimmedTokens}`} โทเคน)`;
         }
         if (lastApi) {
@@ -2968,9 +2981,24 @@ function refreshUi() {
     if (st && hasBacklog(s, st, c.chat.length)) warns.push(`ยังไม่สรุป ${pendingOf(st, c.chat.length)} ข้อความ (โหมด${MODE_TH[s.mode]}) ข้อความเหล่านี้ถูกส่งเต็มทุกเทิร์น กด "สรุปตอนนี้" เพื่อประหยัดโทเคนและไม่ให้ข้อความเก่าหลุดจาก context`);
     $('#mh_warn').html(warns.map(w => `<div><i class="fa-solid fa-triangle-exclamation"></i> ${esc(w)}</div>`).join(''));
 
-    if (managerEl?.isConnected) renderManagerHeader();
+    if (managerEl?.isConnected) { renderManagerHeader(); refreshRecallMarks(); }
     renderTopbar();
     applyIcon();
+}
+
+/**
+ * The library stays open while the chat goes on: after a send, redraw it so the
+ * "sent last" marks follow, unless the user is typing in it (the redraw would
+ * drop the cursor; the marks catch up on the next send or when it is reopened).
+ */
+function refreshRecallMarks() {
+    if (!lastInjection || marksFor === lastInjection) return;
+    const list = managerEl?.querySelector('.mh_list');
+    if (!list) return;
+    const ae = document.activeElement;
+    if (ae && managerEl.contains(ae) && ae.matches('textarea, input')) return;
+    marksFor = lastInjection;
+    renderManagerList();
 }
 
 // ---------------------------------------------------------------- actions
@@ -3093,7 +3121,8 @@ async function showLastInjection() {
     const li = lastInjection;
     const { Popup, POPUP_TYPE } = ctx();
     if (!li) return toast.info('ยังไม่มีการส่งข้อความตั้งแต่เปิดแชทนี้ ลองส่งหรือ swipe หนึ่งครั้ง');
-    const rows = li.picked.map(p => `<li>${p.arc ? '<i class="fa-solid fa-book"></i> ภาค: ' : ''}<b>${esc(p.title)}</b> <small>${esc(p.why.join(' · '))}</small></li>`).join('');
+    const rows = li.picked.map(p => `<li>${p.arc ? '<i class="fa-solid fa-book"></i> ภาค: ' : ''}<b>${esc(p.title)}</b> <small>${esc(p.why.join(' · '))}</small></li>`).join('')
+        + (li.arcSkipped ?? []).map(a => `<li class="mh_skip"><i class="fa-solid fa-book"></i> ภาค: <b>${esc(a.title)}</b> <small>เกี่ยวข้อง (${esc(a.why.join(' · '))}) แต่ยาว ~${a.tokens} โทเคน เกินงบดึงภาคที่เหลือ ~${a.room} จึงไม่ได้ส่ง</small></li>`).join('');
     const html = `<div class="mh_preview">
       <h3>สิ่งที่ Memory Hub ใส่ใน prompt ล่าสุด</h3>
       <p>ไม่ส่งข้อความที่สรุปแล้ว <b>${li.trimmed}</b> ข้อความ (${li.trimmedTokens === null ? 'กำลังนับโทเคน…' : `~${li.trimmedTokens} โทเคน`}) ·
@@ -3170,7 +3199,15 @@ function arcCard(st, a, recalled, byId) {
     const open = expandedArcs.has(a.id);
     const members = open ? a.members.map(id => byId.get(id)).filter(Boolean) : [];
     const cut = { ai: 'AI เลือกจุดตัด', fixed: 'ตัดตามจำนวน', auto: 'ใช้จำนวนมาตรฐาน' }[a.cutBy];
-    return `<div class="mh_card mh_arc${a.pinned ? ' mh_pinned' : ''}${recalled.has(a.id) ? ' mh_recalled' : ''}" data-arc="${esc(a.id)}">
+    // what the last prompt took from this arc: the arc itself, memories inside it, or nothing
+    const self = recalled.has(a.id);
+    const inside = a.members.filter(id => recalled.has(id)).length;
+    const skipped = lastInjection?.arcSkipped?.find(x => x.id === a.id);
+    const sent = [
+        self ? 'ภาคนี้ (สรุปทั้งภาค)' : '',
+        inside ? `ความจำข้างใน ${inside} ก้อน${open ? '' : ' (กด "ดูความจำในภาคนี้" เพื่อดูว่าก้อนไหน)'}` : '',
+    ].filter(Boolean).join(' + ');
+    return `<div class="mh_card mh_arc${a.pinned ? ' mh_pinned' : ''}${self ? ' mh_recalled' : inside ? ' mh_recalled_in' : ''}" data-arc="${esc(a.id)}">
       <div class="mh_card_head">
         <span class="mh_arc_no">ภาค ${i + 1}</span>
         <input class="text_pole mh_title" value="${esc(a.title)}" placeholder="ชื่อภาค">
@@ -3186,13 +3223,15 @@ function arcCard(st, a, recalled, byId) {
         ${a.truncated ? ' <span class="mh_trunc" title="คำตอบของโมเดลถูกตัดกลางคัน ภาคนี้อาจไม่ครบ — เพิ่ม Response length แล้วกดปุ่มลูกศรวน (สรุปใหม่)"><i class="fa-solid fa-triangle-exclamation"></i> ไม่ครบ</span>' : ''}</div>
       <textarea class="text_pole mh_keys" rows="1" placeholder="คีย์ (คั่นด้วย , หรือขึ้นบรรทัดใหม่)">${esc((a.keys ?? []).join(', '))}</textarea>
       <textarea class="text_pole mh_text" rows="5">${esc(a.text)}</textarea>
-      ${recalled.has(a.id) ? '<small class="mh_tag">ถูกใส่ใน prompt ล่าสุด</small>' : ''}
+      ${sent ? `<small class="mh_tag">ถูกใส่ใน prompt ล่าสุด: ${esc(sent)}</small>` : ''}
+      ${skipped ? `<small class="mh_tag mh_tag_skip" title="ตั้งงบได้ที่ Extensions → Memory Hub → ภาค → งบโทเคนต่อภาคที่ดึง">ภาคนี้เกี่ยวข้องกับเทิร์นล่าสุด แต่ยาว ~${skipped.tokens} โทเคน เกินงบดึงภาค (~${skipped.room}) จึงไม่ได้ส่ง</small>` : ''}
       <div class="mh_arc_toggle" tabindex="0" role="button"><i class="fa-solid fa-caret-${open ? 'down' : 'right'}"></i> ${open ? 'ซ่อน' : 'ดู'}ความจำในภาคนี้ (${a.members.length})</div>
       ${open ? `<div class="mh_arc_members">${members.map(m => memoryCard(m, recalled.has(m.id))).join('')}</div>` : ''}
     </div>`;
 }
 
 function renderManagerList() {
+    marksFor = lastInjection;
     const st = state();
     const list = managerEl?.querySelector('.mh_list');
     if (!list || !st) return;
