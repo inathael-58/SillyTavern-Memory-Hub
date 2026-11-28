@@ -82,6 +82,10 @@
 .mh_card.mh_pinned .mh_pin { opacity: 1; color: var(--SmartThemeQuoteColor, #e18a24); }
 .mh_card .mh_keys { font-size: 0.85em; resize: none; overflow: hidden; min-height: 0; line-height: 1.4; field-sizing: content; }
 .mh_card .mh_tag { opacity: 0.75; color: var(--SmartThemeQuoteColor, #e18a24); }
+/* an arc whose own text was not sent, but memories inside it were: a fainter bar */
+.mh_card.mh_recalled_in { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 40%, transparent); }
+.mh_card .mh_tag_skip { color: inherit; opacity: 0.7; }
+.mh_preview li.mh_skip { opacity: 0.7; }
 
 .mh_preview { text-align: left; }
 .mh_preview pre {
