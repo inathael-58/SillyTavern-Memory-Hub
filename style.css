@@ -10,7 +10,7 @@
 }
 
 /* error texts (JSON, URLs) have no spaces: let them wrap instead of widening the panel */
-.memory-hub-settings, #mh_topbar_panel, .mh_card, .mh_preview { overflow-wrap: anywhere; }
+.memory-hub-settings, #mh_topbar_panel, .mh_hubpop, .mh_card, .mh_preview { overflow-wrap: anywhere; }
 /* nothing inside may make the extensions column wider than it is */
 .memory-hub-settings { contain: inline-size; max-width: 100%; }
 
@@ -204,16 +204,27 @@ body.reduced-motion #mh_topbar_btn.mh_busy { animation: none; }
     border-bottom: 1px solid var(--SmartThemeBorderColor, #555);
     color: var(--SmartThemeBodyColor, #ddd);
 }
-#mh_topbar_panel .mh_tp_head { display: flex; align-items: center; gap: 0.5em; }
-#mh_topbar_panel .mh_tp_close { margin-left: auto; cursor: pointer; opacity: 0.7; padding: 0.2em; }
-#mh_topbar_panel .mh_tp_dim { opacity: 0.7; }
-#mh_topbar_panel .mh_tp_job { margin: 0.3em 0; }
-#mh_topbar_panel .mh_tp_stop { margin-left: 0.5em; }
-#mh_topbar_panel .mh_ok { color: var(--mhub-ok-text); }
-#mh_topbar_panel .mh_bad { color: var(--mhub-bad-text); }
-#mh_topbar_panel a { color: var(--SmartThemeQuoteColor, #e18a24); }
-#mh_topbar_panel .mh_tp_btns { display: flex; flex-wrap: wrap; gap: 0.3em; margin-top: 0.4em; }
-#mh_topbar_panel .mh_tp_btns .menu_button { width: auto; flex: 1 1 auto; margin: 0; padding: 0.3em 0.6em; white-space: nowrap; }
+/* 2.1.6: the same panel in a popup, from the wand menu */
+.mh_hubpop { text-align: left; font-size: 0.95em; line-height: 1.5; }
+.mh_hubpop .mh_tp_close { display: none; } /* the popup has its own ปิด button */
+#mh_wand_item .mh_wand_icon { width: 1.25em; flex: 0 0 auto; }
+#mh_wand_item .mh_wand_count {
+    margin-left: auto; padding: 0 0.45em; min-width: 1.2em; text-align: center;
+    font-size: 0.8em; line-height: 1.5; border-radius: 999px;
+    border: 1px solid var(--SmartThemeBorderColor, #555); opacity: 0.85;
+    font-variant-numeric: tabular-nums;
+}
+#mh_wand_item .mh_wand_count:empty { display: none; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_head { display: flex; align-items: center; gap: 0.5em; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_close { margin-left: auto; cursor: pointer; opacity: 0.7; padding: 0.2em; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_dim { opacity: 0.7; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_job { margin: 0.3em 0; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_stop { margin-left: 0.5em; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_ok { color: var(--mhub-ok-text); }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_bad { color: var(--mhub-bad-text); }
+:is(#mh_topbar_panel, .mh_hubpop) a { color: var(--SmartThemeQuoteColor, #e18a24); }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_btns { display: flex; flex-wrap: wrap; gap: 0.3em; margin-top: 0.4em; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_btns .menu_button { width: auto; flex: 1 1 auto; margin: 0; padding: 0.3em 0.6em; white-space: nowrap; }
 
 /* ---------------------------------------------------------------- 1.4 icons + export */
 .mh_svg { width: 1em; height: 1em; display: inline-block; vertical-align: -0.125em; }
@@ -242,16 +253,16 @@ body.reduced-motion #mh_topbar_btn.mh_busy { animation: none; }
 /* ---------------------------------------------------------------- 1.5 module tips + top bar modules */
 .mh_modinfo { font-size: 0.85em; opacity: 0.85; min-height: 2.6em; padding: 0.3em 0.5em; border-left: 2px solid var(--SmartThemeQuoteColor, #e18a24); margin-bottom: 0.4em; line-height: 1.45; }
 .mh_modinfo .mh_tp_dim { opacity: 0.7; }
-#mh_topbar_panel .mh_tp_mods { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em; margin: 0.25em 0; }
-#mh_topbar_panel .mh_tp_chip {
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_mods { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em; margin: 0.25em 0; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_chip {
     display: inline-flex; align-items: center; gap: 0.35em;
     padding: 0.05em 0.5em; border-radius: 999px; font-size: 0.9em;
     border: 1px solid var(--SmartThemeQuoteColor, #e18a24);
     background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 15%, transparent);
 }
-#mh_topbar_panel .mh_tp_chip i { cursor: pointer; opacity: 0.6; font-size: 0.85em; }
-#mh_topbar_panel .mh_tp_chip i:hover { opacity: 1; }
-#mh_topbar_panel .mh_tp_add { width: auto; max-width: 7.5em; flex: 0 0 auto; margin: 0; padding: 0.05em 0.4em; font-size: 0.9em; border-radius: 999px; min-height: 0; height: auto; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_chip i { cursor: pointer; opacity: 0.6; font-size: 0.85em; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_chip i:hover { opacity: 1; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_add { width: auto; max-width: 7.5em; flex: 0 0 auto; margin: 0; padding: 0.05em 0.4em; font-size: 0.9em; border-radius: 999px; min-height: 0; height: auto; }
 
 /* version check + hard refresh */
 .mh_verline { font-size: 0.9em; opacity: 0.85; margin: 2px 0 6px; }
@@ -261,9 +272,9 @@ body.reduced-motion #mh_topbar_btn.mh_busy { animation: none; }
 
 /* ---------------------------------------------------------------- 1.11 don't remember (per chat / per bot) */
 #mh_topbar_btn.mh_off { opacity: 0.45; }
-#mh_topbar_panel .mh_tp_off { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2em 0.9em; margin: 0.2em 0; }
-#mh_topbar_panel .mh_tp_off label { display: inline-flex; align-items: center; gap: 0.3em; cursor: pointer; }
-#mh_topbar_panel .mh_tp_off input { margin: 0; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_off { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2em 0.9em; margin: 0.2em 0; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_off label { display: inline-flex; align-items: center; gap: 0.3em; cursor: pointer; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_off input { margin: 0; }
 
 #mh_otherbox { margin: 0.4em 0; }
 #mh_otherbox > b { display: block; margin-bottom: 0.15em; font-size: 0.95em; opacity: 0.9; }
@@ -285,7 +296,7 @@ body.reduced-motion #mh_topbar_btn.mh_busy { animation: none; }
 /* แม่แบบสีที่อ่านออกเสมอ (theme-palette.js) — เฉพาะส่วนที่แสดงข้อมูล: พื้นทึบ และสีเน้น/ตัวอักษรตัดกับพื้นจริง
    ทำงานเมื่อคำนวณสีสำเร็จแล้วเท่านั้น (<html class="mhub-pal">) ถ้าไม่สำเร็จจะใช้สีธีมตรง ๆ แบบเดิม
    ปุ่มและป้ายตัวเลขบนแถบบนไม่อยู่ในนี้ — ให้กลืนกับไอคอนอื่นของ ST */
-html.mhub-pal :is(#mh_topbar_panel, #mh_ownbar, .mh_manager, .memory-hub-settings) {
+html.mhub-pal :is(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .memory-hub-settings) {
     --SmartThemeBlurTintColor: var(--mhub-p-surface);
     --SmartThemeBodyColor: var(--mhub-p-fg);
     --SmartThemeQuoteColor: var(--mhub-p-accent-text);
@@ -301,9 +312,9 @@ html.mhub-pal :is(#mh_topbar_panel, #mh_ownbar, .mh_manager, .memory-hub-setting
 /* ST draws inputs with a grey film (var(--black30a)) that turns muddy on light themes.
    In these panels, once the palette is ready, inputs take its card surface and readable
    text instead, so no custom CSS is needed. */
-html.mhub-pal :where(#mh_topbar_panel, #mh_ownbar, .mh_manager, .memory-hub-settings) :is(.text_pole, textarea, select, input:is([type="text"], [type="search"], [type="number"], [type="url"], [type="email"], [type="password"], :not([type]))) {
+html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .memory-hub-settings) :is(.text_pole, textarea, select, input:is([type="text"], [type="search"], [type="number"], [type="url"], [type="email"], [type="password"], :not([type]))) {
     background-color: var(--mhub-p-surface2);
     color: var(--mhub-p-fg);
     border-color: var(--mhub-p-line);
 }
-html.mhub-pal :where(#mh_topbar_panel, #mh_ownbar, .mh_manager, .memory-hub-settings) :is(.text_pole, textarea, input)::placeholder { color: var(--mhub-p-muted); opacity: 1; }
+html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .memory-hub-settings) :is(.text_pole, textarea, input)::placeholder { color: var(--mhub-p-muted); opacity: 1; }
