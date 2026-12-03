@@ -34,7 +34,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.1.5'; // keep in sync with manifest.json
+const VERSION = '2.1.6'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 
@@ -3592,26 +3592,31 @@ function ensureTopbar() {
     if (!barPanel) {
         barPanel = document.createElement('div');
         barPanel.id = 'mh_topbar_panel';
-        barPanel.addEventListener('click', onTopbarClick);
-        barPanel.addEventListener('change', e => {
-            const sel = e.target.closest?.('.mh_tp_add');
-            if (!sel?.value) return;
-            const id = sel.value;
-            sel.blur(); // let the panel redraw (it waits while a list is open)
-            if (setBotModules([...resolveModules().ids, id])) refreshUi();
-        });
+        bindHubPanel(barPanel);
     }
     if (barPanel.parentElement !== host.parentElement) host.after(barPanel);
     return true;
 }
 
-async function onTopbarClick(e) {
+/** The same buttons work in the top bar panel and in the popup from the wand menu. */
+function bindHubPanel(el) {
+    el.addEventListener('click', e => onHubClick(e, el));
+    el.addEventListener('change', e => {
+        const sel = e.target.closest?.('.mh_tp_add');
+        if (!sel?.value) return;
+        const id = sel.value;
+        sel.blur(); // let the panel redraw (it waits while a list is open)
+        if (setBotModules([...resolveModules().ids, id])) refreshUi();
+    });
+}
+
+async function onHubClick(e, el) {
     const t = e.target;
     if (!(t instanceof Element)) return;
     const a = t.closest('[data-mh]')?.dataset.mh;
     if (!a) return;
     e.preventDefault();
-    if (a === 'close') barPanel.classList.remove('mh_open');
+    if (a === 'close') { if (el === barPanel) barPanel.classList.remove('mh_open'); else closeHubPopup(); }
     else if (a === 'now') await summarizeNow();
     else if (a === 'range') await chooseRangeDialog();
     else if (a === 'carry') await continueInNewChat();
@@ -3665,6 +3670,8 @@ function applyBadgeLook(s) {
 }
 
 function renderTopbar() {
+    renderWand();
+    renderHubPopup();
     if (!ensureTopbar()) return;
     const s = settings();
     const st = state();
@@ -3696,11 +3703,22 @@ function renderTopbar() {
     if (ownBar) ownBar.querySelector('.mh_ownbar_text').textContent = busy ? `${job?.label ?? 'กำลังทำงาน'} ${job?.range ?? ''}` : off ? OFF_TH[off] : `สรุปถึง #${st.lastEnd} · ค้าง ${pending}`;
 
     applyIcon(barBtn);
-    if (!barPanel.classList.contains('mh_open')) return;
+    if (barPanel.classList.contains('mh_open')) paintHubPanel(barPanel);
+}
+
+/** Fills a panel (top bar or wand-menu popup) with the status and buttons of the open chat. */
+function paintHubPanel(el) {
+    const s = settings();
+    const st = state();
+    if (!st) return;
     // A rebuild while the module list is open closes it (iOS shows the picker
     // natively and drops it the moment its <select> is replaced).
     const focused = document.activeElement;
-    if (focused?.tagName === 'SELECT' && barPanel.contains(focused)) return;
+    if (focused?.tagName === 'SELECT' && el.contains(focused)) return;
+    const len = ctx().chat.length;
+    const pending = Math.max(0, len - 1 - st.lastEnd);
+    const backlog = hasBacklog(s, st, len);
+    const off = !busy ? offReason(st) : '';
     const nextAt = st.lastEnd + s.chunkSize + s.keepRaw;
     let jobHtml;
     if (busy && job) {
@@ -3745,8 +3763,76 @@ function renderTopbar() {
         <div class="menu_button" data-mh="last"><i class="fa-solid fa-eye"></i> ส่งอะไรไปล่าสุด</div>
       </div>`;
     // only touch the DOM when something changed (this runs every 2 s)
-    if (barPanel.dataset.html !== html) { barPanel.innerHTML = html; barPanel.dataset.html = html; }
-    applyIcon(barPanel);
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+    applyIcon(el);
+}
+
+// ---------------------------------------------------------------- wand menu
+
+// For people without the chat top bar: "Memory Hub" in the wand menu opens the
+// same panel in a popup, with the number of memories of the open chat.
+let hubPop = null; // { el, popup } while the popup is open
+
+function ensureWand() {
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu) return null;
+    let item = document.getElementById('mh_wand_item');
+    if (item && item.parentElement === menu) return item;
+    if (!item) {
+        item = document.createElement('div');
+        item.id = 'mh_wand_item';
+        item.className = 'list-group-item flex-container flexGap5 interactable';
+        item.tabIndex = 0;
+        item.setAttribute('role', 'listitem');
+        item.innerHTML = '<span class="mh_icon_slot mh_wand_icon"></span><span>Memory Hub</span><span class="mh_wand_count"></span>';
+        const open = () => { $(menu).hide(); openHubPopup(); };
+        item.addEventListener('click', open);
+        item.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+    }
+    menu.appendChild(item);
+    return item;
+}
+
+function renderWand() {
+    const item = ensureWand();
+    if (!item) return;
+    const st = state();
+    const n = st?.memories.length ?? 0;
+    const count = item.querySelector('.mh_wand_count');
+    const text = n ? String(n) : '';
+    if (count.textContent !== text) count.textContent = text;
+    item.title = !st ? 'Memory Hub: เปิดแชทก่อน'
+        : `Memory Hub: ความจำ ${n} ก้อน${st.arcs.length ? ` · ${st.arcs.length} ภาค` : ''} · สรุปแล้วถึงข้อความ #${st.lastEnd}`;
+    applyIcon(item);
+}
+
+async function openHubPopup() {
+    if (!state()) return toast.warn('เปิดแชทก่อน');
+    if (hubPop) return;
+    const { Popup, POPUP_TYPE } = ctx();
+    const el = document.createElement('div');
+    el.className = 'mh_hubpop';
+    bindHubPanel(el);
+    const popup = new Popup(el, POPUP_TYPE.TEXT, '', { okButton: 'ปิด', allowVerticalScrolling: true });
+    hubPop = { el, popup };
+    const shown = popup.show(); // show first: an error while drawing must not keep it closed
+    try { paintHubPanel(el); } catch (err) { console.error(LOG, 'hub popup', err); toast.err(`แสดงแผงไม่สำเร็จ: ${errText(err)}`); }
+    try { await shown; } finally { if (hubPop?.el === el) hubPop = null; }
+}
+
+function closeHubPopup() {
+    const p = hubPop;
+    hubPop = null;
+    if (!p) return;
+    if (typeof p.popup.completeCancelled === 'function') p.popup.completeCancelled();
+    else p.popup.complete(ctx().POPUP_RESULT?.CANCELLED ?? null);
+}
+
+function renderHubPopup() {
+    if (!hubPop) return;
+    if (!hubPop.el.isConnected) { hubPop = null; return; }
+    if (!state()) { closeHubPopup(); return; }
+    paintHubPanel(hubPop.el);
 }
 
 // ---------------------------------------------------------------- init
@@ -3892,8 +3978,9 @@ jQuery(() => {
         eventSource.on(E.MESSAGE_RECEIVED, () => setTimeout(checkOtherSummary, 1500));
         eventSource.on(E.MESSAGE_SENT, () => renderTopbar());
         if (E.APP_READY) eventSource.on(E.APP_READY, () => renderTopbar());
+        renderWand();
         // the Top Info Bar may load after us, or be switched on/off later
-        setInterval(() => { if (settings().topbar) renderTopbar(); }, 2000);
+        setInterval(() => { if (settings().topbar || hubPop) renderTopbar(); else renderWand(); }, 2000);
         eventSource.on(E.MESSAGE_DELETED, () => reconcile({ announce: true }));
         eventSource.on(E.CHAT_CHANGED, () => {
             clearPrompts();
