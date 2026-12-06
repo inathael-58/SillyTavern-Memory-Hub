@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.4.0'; // keep in sync with manifest.json
+const VERSION = '2.4.1'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -133,6 +133,7 @@ const DEFAULTS = Object.freeze({
     castScene: true,        // also send the important characters at the place the story is now
     castArchive: 10,        // minor characters not seen for this many memories are archived (0 = never)
     noCastBots: {},         // 'group:<id>' -> true: no cast registry (characters use the memhub-nocast card tag)
+    castLoreBooks: {},      // bot key -> the lorebook "send to lorebook" last wrote to (':chat' = the chat's own lorebook)
     style: 'modules',       // modules | custom
     defaultModules: null,   // module ids for bots without a choice; null = relationship (solo) / ensemble+story (group)
     botModules: {},         // 'group:<id>' -> module ids (characters keep theirs as tags on the card)
@@ -3485,14 +3486,97 @@ const castPair = (a, b) => [a, b].sort().join('|');
 
 // ---------------------------------------------------------------- cast registry: lorebook entries
 
-/** Every lorebook there is, the chat's own first; and the one to offer first. */
+const NEW_CHAT_BOOK = '::new-chat-book';
+const CHAT_BOOK = ':chat';
+const BOOK_KIND_TH = {
+    char: ['ของการ์ด', 'ทุกแชทของบอทนี้ใช้เล่มนี้ร่วมกัน เริ่มรูทใหม่ก็ยังเห็น NPC เหล่านี้'],
+    extra: ['เสริมของการ์ด', 'ทุกแชทของบอทนี้ใช้เล่มนี้ร่วมกัน เริ่มรูทใหม่ก็ยังเห็น NPC เหล่านี้'],
+    chat: ['ของแชทนี้', 'ใช้ได้เฉพาะแชทนี้ ถ้าเริ่มรูทใหม่ด้วยแชทใหม่ แชทนั้นจะไม่มีเล่มนี้'],
+    global: ['เปิดทั้งเครื่อง', 'ทุกแชทของทุกบอทเห็นเล่มนี้'],
+    off: ['ไม่ได้เปิดกับแชทนี้', 'เล่มนี้ไม่ได้เปิดกับแชทนี้ บอทจะไม่เห็นเอนทรีจนกว่าจะเปิดเล่มนี้ (ผูกกับการ์ด กับแชท หรือเปิดทั้งเครื่อง)'],
+    new: ['สร้างใหม่', 'สร้าง lorebook ว่างแล้วผูกกับแชทนี้ (เหมือนปุ่ม lorebook ของแชทในเมนูแชท) ใช้ได้เฉพาะแชทนี้'],
+};
+
+/**
+ * Every lorebook there is, each with how it reaches this chat: the card's own,
+ * the card's additional ones, the chat's own, the global ones, then the rest.
+ * Without a chat lorebook, making one is offered too. `first` is the one this
+ * bot last wrote to, else the card's own, else the chat's.
+ */
 async function loreBookChoices() {
+    const c = ctx();
     const wi = await worldInfoModule();
-    const active = await activeBookNames();
-    const all = Array.isArray(wi?.world_names) ? wi.world_names : [];
-    const list = [...new Set([...active, ...all])];
-    const first = chatCharacters()[0]?.data?.extensions?.world || ctx().chatMetadata?.world_info || active[0] || list[0] || '';
+    const kind = new Map();
+    const put = (n, k) => { if (typeof n === 'string' && n.trim() && !kind.has(n)) kind.set(n, k); };
+    for (const ch of chatCharacters()) put(ch.data?.extensions?.world, 'char');
+    for (const ch of chatCharacters()) {
+        const file = String(ch.avatar ?? '').replace(/\.[^.]+$/, '');
+        for (const b of wi?.world_info?.charLore?.find(x => x.name === file)?.extraBooks ?? []) put(b, 'extra');
+    }
+    const chatBook = c.chatMetadata?.world_info;
+    put(chatBook, 'chat');
+    for (const b of wi?.selected_world_info ?? []) put(b, 'global');
+    const rest = (Array.isArray(wi?.world_names) ? wi.world_names : []).filter(b => !kind.has(b)).sort((a, b) => a.localeCompare(b));
+    for (const b of rest) put(b, 'off');
+    const list = [...kind].map(([name, k]) => ({ name, kind: k }));
+    if (!chatBook && c.chatId) list.push({ name: NEW_CHAT_BOOK, kind: 'new' });
+    const has = n => list.some(x => x.name === n);
+    const last = settings().castLoreBooks?.[botKey()];
+    const first = (last === CHAT_BOOK ? (chatBook || (has(NEW_CHAT_BOOK) ? NEW_CHAT_BOOK : '')) : has(last) ? last : '')
+        || list.find(x => x.kind === 'char')?.name || chatBook || list[0]?.name || '';
     return { list, first };
+}
+
+function bookPickerHtml({ list, first }) {
+    const label = x => x.kind === 'new' ? '+ สร้าง lorebook ของแชทนี้' : `${x.name} (${BOOK_KIND_TH[x.kind][0]})`;
+    const kindOf = n => list.find(x => x.name === n)?.kind ?? 'off';
+    return `<label>lorebook <select class="text_pole mh_lore_book">${list.map(x => `<option value="${esc(x.name)}"${x.name === first ? ' selected' : ''}>${esc(label(x))}</option>`).join('')}</select></label>
+      <small class="mh_lore_book_hint">${esc(BOOK_KIND_TH[kindOf(first)][1])}</small>`;
+}
+function wireBookPicker(box, { list }) {
+    const sel = box.querySelector('.mh_lore_book');
+    const hint = box.querySelector('.mh_lore_book_hint');
+    sel?.addEventListener('change', () => { hint.textContent = BOOK_KIND_TH[list.find(x => x.name === sel.value)?.kind ?? 'off'][1]; });
+}
+
+/** Makes an empty lorebook and binds it to this chat, as SillyTavern's chat lorebook button does. */
+async function createChatBook() {
+    const c = ctx();
+    const wi = await worldInfoModule();
+    const taken = new Set(Array.isArray(wi?.world_names) ? wi.world_names : []);
+    const base = `Chat Book ${c.chatId ?? Date.now()}`.replace(/[^a-z0-9]/gi, '_').replace(/_{2,}/g, '_').substring(0, 60);
+    let name = base;
+    for (let i = 2; taken.has(name); i++) name = `${base}_${i}`;
+    if (typeof wi?.createNewWorldInfo === 'function') await wi.createNewWorldInfo(name, { interactive: false });
+    else {
+        const save = c.saveWorldInfo ?? wi?.saveWorldInfo;
+        if (typeof save !== 'function') throw new Error('SillyTavern เวอร์ชันนี้สร้าง lorebook จากส่วนขยายไม่ได้');
+        await save(name, { entries: {} }, true);
+        await wi?.updateWorldInfoList?.();
+    }
+    c.chatMetadata.world_info = name;
+    await (c.saveMetadata?.() ?? saveState());
+    try { globalThis.$?.('.chat_lorebook_button').addClass('world_set'); } catch { /* only the button's look */ }
+    lore.dirty = true;
+    return name;
+}
+
+/** The lorebook picked in a dialog (made first if it is a new chat lorebook); remembered for this bot. */
+async function pickedBook(box, { list }) {
+    let book = box.querySelector('.mh_lore_book')?.value ?? '';
+    const kind = list.find(x => x.name === book)?.kind;
+    if (book === NEW_CHAT_BOOK) {
+        book = await createChatBook();
+        toast.ok(`สร้าง lorebook "${book}" และผูกกับแชทนี้แล้ว`);
+    }
+    const key = botKey();
+    if (key && book) {
+        const s = settings();
+        s.castLoreBooks ??= {};
+        s.castLoreBooks[key] = kind === 'chat' || kind === 'new' ? CHAT_BOOK : book;
+        ctx().saveSettingsDebounced();
+    }
+    return book;
 }
 
 /** A blank entry with SillyTavern's usual defaults, for when its own maker cannot be loaded. */
@@ -3543,22 +3627,23 @@ async function saveToLorebook(book, items) {
 /** One card to the lorebook, with its keys and text shown for editing first. */
 async function castToLoreDialog(card) {
     const c = ctx();
-    const { list, first } = await loreBookChoices();
-    if (!list.length) return toast.warn('ยังไม่มี lorebook ให้บันทึก สร้าง lorebook ใน World Info ก่อน');
+    const books = await loreBookChoices();
+    if (!books.list.length) return toast.warn('ยังไม่มี lorebook ให้บันทึก สร้าง lorebook ใน World Info ก่อน');
     const entry = castLoreEntry(card);
     const box = document.createElement('div');
     box.className = 'mh_carry';
     box.innerHTML = `<h3>ส่ง ${esc(card.name)} ไป lorebook</h3>
-      <p>เอนทรีนี้ใช้ข้ามรูทได้: คีย์มีสถานที่และบทบาท เอนทรีจึงถูกส่งเมื่อเรื่องไปถึงที่นั้นแม้ยังไม่มีใครเรียกชื่อ และเนื้อหาไม่มีสถานะของรูทนี้ (ตอนนี้ ความสัมพันธ์)</p>
-      <label>lorebook <select class="text_pole mh_lore_book">${list.map(b => `<option${b === first ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select></label>
+      <p>คีย์มีสถานที่และบทบาท เอนทรีจึงถูกส่งเมื่อเรื่องไปถึงที่นั้นแม้ยังไม่มีใครเรียกชื่อ เนื้อหาไม่มีสถานะของรูทนี้ (ตอนนี้ ความสัมพันธ์) เก็บใน lorebook ของการ์ดเพื่อใช้ข้ามรูท หรือของแชทนี้ถ้าอยากเก็บไว้แค่รูทนี้</p>
+      ${bookPickerHtml(books)}
       <label>คีย์ (คั่นด้วย ,) <input class="text_pole mh_lore_keys" value="${esc(entry.keys.join(', '))}"></label>
       <label>เนื้อหา <textarea class="text_pole mh_lore_content" rows="6">${esc(entry.content)}</textarea></label>
       <small>ถ้า lorebook เล่มนี้มีเอนทรีชื่อนี้อยู่แล้ว จะอัปเดตเอนทรีเดิมแทนการสร้างใหม่</small>`;
+    wireBookPicker(box, books);
     const ok = await c.callGenericPopup(box, c.POPUP_TYPE.CONFIRM, '', { okButton: 'บันทึกลง lorebook', cancelButton: 'ยกเลิก' });
     if (!ok) return false;
-    const book = box.querySelector('.mh_lore_book').value;
     const keys = box.querySelector('.mh_lore_keys').value.split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
     try {
+        const book = await pickedBook(box, books);
         const r = await saveToLorebook(book, [{ name: card.name, keys: keys.length ? keys : [card.name], content: box.querySelector('.mh_lore_content').value }]);
         toast.ok(`${r.updated ? 'อัปเดต' : 'เพิ่ม'} ${card.name} ใน lorebook "${book}" แล้ว`);
         return true;
@@ -3570,20 +3655,21 @@ async function castManyToLoreDialog(cards, nowIdx) {
     const c = ctx();
     const pick = cards.filter(x => !x.lore && !x.hidden && x.origin === 'new' && (x.role || x.look || x.voice));
     if (!pick.length) return toast.info('ไม่มีตัวละครที่สร้างในเรื่องนี้ที่ยังไม่อยู่ใน lorebook');
-    const { list, first } = await loreBookChoices();
-    if (!list.length) return toast.warn('ยังไม่มี lorebook ให้บันทึก สร้าง lorebook ใน World Info ก่อน');
+    const books = await loreBookChoices();
+    if (!books.list.length) return toast.warn('ยังไม่มี lorebook ให้บันทึก สร้าง lorebook ใน World Info ก่อน');
     const box = document.createElement('div');
     box.className = 'mh_carry';
     box.innerHTML = `<h3>ส่ง NPC ที่สร้างในเรื่องนี้ไป lorebook</h3>
       <p>แต่ละตัวได้เอนทรีที่คีย์มีชื่อ ชื่อเรียกอื่น สถานที่ และบทบาท เนื้อหามีแค่บทบาท สถานที่ หน้าตา และวิธีพูด (ไม่มีสถานะของรูทนี้) ตัวสำคัญถูกเลือกไว้ให้แล้ว</p>
-      <label>lorebook <select class="text_pole mh_lore_book">${list.map(b => `<option${b === first ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select></label>
+      ${bookPickerHtml(books)}
       <div class="mh_lore_pick">${pick.map((x, i) => `<label class="checkbox_label"><input type="checkbox" data-i="${i}"${castStatus(x, nowIdx, settings().castArchive).major ? ' checked' : ''}> <b>${esc(x.name)}</b> <small>${esc([x.role, x.place].filter(Boolean).join(' · '))}</small></label>`).join('')}</div>`;
+    wireBookPicker(box, books);
     const ok = await c.callGenericPopup(box, c.POPUP_TYPE.CONFIRM, '', { okButton: 'บันทึกลง lorebook', cancelButton: 'ยกเลิก', allowVerticalScrolling: true });
     if (!ok) return false;
     const chosen = [...box.querySelectorAll('.mh_lore_pick input:checked')].map(el => pick[Number(el.dataset.i)]).filter(Boolean);
     if (!chosen.length) return false;
-    const book = box.querySelector('.mh_lore_book').value;
     try {
+        const book = await pickedBook(box, books);
         const r = await saveToLorebook(book, chosen.map(x => { const e = castLoreEntry(x); return { name: x.name, keys: e.keys, content: e.content }; }));
         toast.ok(`lorebook "${book}": เพิ่ม ${r.made} ตัว${r.updated ? ` อัปเดต ${r.updated} ตัว` : ''}`);
         return true;
