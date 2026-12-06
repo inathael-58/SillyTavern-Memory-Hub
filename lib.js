@@ -161,7 +161,7 @@ const CAST_FIELD = {
     sync: 'sync',
 };
 const CAST_TEXT = ['role', 'look', 'voice', 'place', 'now', 'ties'];
-const EMPTY_VALUE = /^(?:none|n\/a|-|—|\(none\)|ไม่มี|unknown|ไม่ทราบ|same|unchanged|ไม่เปลี่ยน)\.?$/i;
+const EMPTY_VALUE = /^[(\[]?(?:none|n\/a|-|—|\?|ไม่มี|unknown|not (?:mentioned|specified|stated|given|described)|unspecified|unclear|ไม่ทราบ(?:แน่ชัด)?|ยังไม่ทราบ|ไม่ระบุ|ไม่ได้ระบุ|ยังไม่ระบุ|ไม่ปรากฏ|ไม่ชัดเจน|same|unchanged|ไม่เปลี่ยน(?:แปลง)?)[)\]]?\.?$/i;
 const CAST_HEAD = /^\s*(?:cast|characters|ตัวละคร)\s*[:：]\s*(.*)$/i;
 const WHERE_HEAD = /^\s*(?:where|scene|สถานที่)\s*[:：]\s*(.*)$/i;
 const OTHER_HEAD = /^\s*(?:title|ชื่อ|keys?|keywords?|คีย์|facts?|ข้อเท็จจริง|summary|สรุป|where|scene|สถานที่|cast|characters|ตัวละคร)\s*[:：]/i;
@@ -294,7 +294,8 @@ export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {
             const skip = (resetAt.get(card.id) ?? -1) >= idx;
             if (d.sync && !skip) { for (const f of CAST_TEXT) { delete card[f]; card.set[f] = idx; } delete card.gone; }
             if (!skip) {
-                for (const f of CAST_TEXT) if (d[f]) { card[f] = d[f]; card.set[f] = idx; }
+                // notes kept from before a value like "not given" was recognised as empty
+                for (const f of CAST_TEXT) if (d[f] && !EMPTY_VALUE.test(String(d[f]).trim())) { card[f] = d[f]; card.set[f] = idx; }
                 if (d.gone !== undefined) { if (d.gone) card.gone = d.gone; else delete card.gone; card.set.gone = idx; }
                 if (d.lh) card.lh = d.lh; // the lorebook text this note was written against
             }

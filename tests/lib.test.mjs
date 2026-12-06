@@ -618,3 +618,14 @@ test('buildCastBackfillPrompt: the cast rule talks about memories, not new messa
     assert.match(p, /<cast n="1">/);
     assert.doesNotMatch(buildCastBackfillPrompt({ self: false }), /and \{\{char\}\}/);
 });
+
+test('"not given" values are dropped, not shown as text', () => {
+    const d = parseCastLine('Mira | look: ไม่ระบุ | voice: (not specified) | role: บาริสต้า | place: ยังไม่ทราบ | now: ?');
+    assert.deepEqual(d, { name: 'Mira', role: 'บาริสต้า' });
+});
+
+test('the player character\'s other names go into the cast rule', () => {
+    const p = buildCastBackfillPrompt({ self: true, userAka: ['รุ่ยเฟย'] });
+    assert.match(p, /except \{\{user\}\} \(the player's character, also called รุ่ยเฟย\) and \{\{char\}\}/);
+    assert.match(buildPrompt([], { cast: { self: false, userAka: ['A', 'B'] } }), /also called A, B\)\./);
+});
