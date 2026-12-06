@@ -214,9 +214,10 @@ const bullets = (lines, indent = '  • ') => lines.map(l => indent + l).join('\
  * `self` = the bot is one character whose card already says who it is, so
  * it gets no line; a narrator or world card, or a group, lists everyone.
  */
-export function castRule({ self = true } = {}) {
+export function castRule({ self = true, userAka = [] } = {}) {
+    const user = userAka.length ? `{{user}} (the player's character, also called ${userAka.join(', ')})` : '{{user}}';
     return `- where: the place where NEW MESSAGES end.
-- cast: one line per character who appears or changes in NEW MESSAGES, except {{user}}${self ? ' and {{char}}' : ''}. Format: Name | field: value | field: value
+- cast: one line per character who appears or changes in NEW MESSAGES, except ${user}${self ? ' and {{char}}' : ''}. Format: Name | field: value | field: value
   Fields: aka (other names or titles), role (who they are), look (appearance), voice (how they talk), place (where they are now), now (current state, mood, what they are doing), ties (how they stand with {{user}} and others), origin (canon = from the source work or setting, new = invented in this story), tier (major = matters to the plot or will likely return, minor = passer-by), gone (dead or left).
   Use the exact name from KNOWN CHARACTERS when the character is there, and write only fields that are new or changed since then. Leave out a character with nothing new.
   A character the story invented: give role, look and voice the first time.
@@ -229,8 +230,8 @@ export function castRule({ self = true } = {}) {
  * The registry built from memories written before it existed: one call reads a
  * batch of numbered memories and answers a cast block for each.
  */
-export function buildCastBackfillPrompt({ self = true } = {}) {
-    const rule = castRule({ self }).replaceAll('where NEW MESSAGES end', 'where that memory ends').replaceAll('NEW MESSAGES', 'that memory');
+export function buildCastBackfillPrompt({ self = true, userAka = [] } = {}) {
+    const rule = castRule({ self, userAka }).replaceAll('where NEW MESSAGES end', 'where that memory ends').replaceAll('NEW MESSAGES', 'that memory');
     return `You are the memory keeper of an ongoing story, and you keep a registry of its characters.
 MEMORIES are summaries of the story so far, numbered, oldest first. For each memory, note the characters in it as of the end of that memory.
 

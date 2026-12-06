@@ -345,3 +345,5 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
 .mh_carry label > .text_pole { width: 100%; box-sizing: border-box; }
 .mh_castmgr .mh_cast_suggest .mh_btns .menu_button { white-space: normal; overflow-wrap: anywhere; text-align: center; }
 :is(#mh_topbar_panel, .mh_hubpop) .mh_tp_castinfo { margin: 0 0 0.3em 0.9em; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_castrow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em 0.6em; margin: 0.2em 0; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_smallbtn { width: auto; margin: 0; padding: 0.3em 0.8em; white-space: nowrap; display: inline-flex; align-items: center; gap: 0.4em; }

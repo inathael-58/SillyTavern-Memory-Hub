@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.1'; // keep in sync with manifest.json
+const VERSION = '2.5.2'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -134,6 +134,7 @@ const DEFAULTS = Object.freeze({
     castArchive: 10,        // minor characters not seen for this many memories are archived (0 = never)
     noCastBots: {},         // 'group:<id>' -> true: no cast registry (characters use the memhub-nocast card tag)
     castLoreBooks: {},      // bot key -> the lorebook "send to lorebook" last wrote to (':chat' = the chat's own lorebook)
+    castPlayerAka: {},      // persona name -> other names the story gives the player's character (never in the registry)
     style: 'modules',       // modules | custom
     defaultModules: null,   // module ids for bots without a choice; null = relationship (solo) / ensemble+story (group)
     botModules: {},         // 'group:<id>' -> module ids (characters keep theirs as tags on the card)
@@ -539,7 +540,26 @@ const castOn = () => !!settings().castEnabled && !botNoCast();
 const castInPrompt = () => castOn() && !(settings().style === 'custom' && String(settings().prompt ?? '').trim());
 /** A single-character bot already has its card; a group, a narrator or a world card lists everyone. */
 const castSelf = () => !isGroup() && !activeModules().some(m => m.id === 'ensemble');
-const castExclude = () => { const c = ctx(); return [c.name1, castSelf() ? c.name2 : ''].filter(Boolean); };
+/**
+ * Other names the story gives the player's character (the persona called "Ruifei"
+ * in SillyTavern may be "รุ่ยเฟย" in the story). Kept per persona name, so every
+ * chat with that persona leaves them out of the registry.
+ */
+function playerAka() {
+    const c = ctx();
+    const own = settings().castPlayerAka?.[c.name1] ?? [];
+    return [...new Set(own.map(x => String(x).trim()).filter(x => x && castKey(x) !== castKey(c.name1)))];
+}
+function setPlayerAka(names) {
+    const s = settings();
+    const key = ctx().name1;
+    if (!key) return;
+    s.castPlayerAka ??= {};
+    const list = [...new Set(names.map(x => String(x).trim()).filter(Boolean))];
+    if (list.length) s.castPlayerAka[key] = list; else delete s.castPlayerAka[key];
+    saveSettings();
+}
+const castExclude = () => { const c = ctx(); return [c.name1, ...playerAka(), castSelf() ? c.name2 : ''].filter(Boolean); };
 
 // The lorebooks this chat uses (the card's, its extra books, the chat's, the global
 // ones), as an index of the names they know. Refreshed on chat change, when a
@@ -1028,7 +1048,7 @@ function fill(template, withOverview) {
 function summaryTemplate() {
     const s = settings();
     if (s.style === 'custom' && String(s.prompt ?? '').trim()) return s.prompt;
-    return buildPrompt(activeModules(), { group: isGroup(), cast: castInPrompt() ? { self: castSelf() } : null });
+    return buildPrompt(activeModules(), { group: isGroup(), cast: castInPrompt() ? { self: castSelf(), userAka: playerAka() } : null });
 }
 
 /**
@@ -1918,7 +1938,7 @@ async function castBackfillBatch(batch) {
     const known = castKnown(batch.map(textOf).join('\n'));
     if (known) parts.push(known);
     parts.push(`MEMORIES:\n${batch.map((m, i) => `[${i + 1}] ${m.title ? `${m.title}: ` : ''}${String(m.text ?? '').trim()}`).join('\n\n')}`);
-    const system = ctx().substituteParams(buildCastBackfillPrompt({ self: castSelf() }));
+    const system = ctx().substituteParams(buildCastBackfillPrompt({ self: castSelf(), userAka: playerAka() }));
     // at least what a summary gets: thinking models spend much of it before answering
     const max = Math.max(wordBudget().response, batch.length * 400 + 800);
     const raw = await callModel(system, ctx().substituteParams(parts.join('\n\n')), max,
@@ -3664,6 +3684,31 @@ function castUnmerge(st, card, i) {
 }
 const castPair = (a, b) => [a, b].sort().join('|');
 
+/** The card is the player's character under another name: its names leave the registry, here and in every chat with this persona. */
+function markPlayer(card) {
+    setPlayerAka([...playerAka(), card.name, ...(card.aka ?? [])]);
+    toast.ok(`${card.name} คือตัวผู้เล่น (${ctx().name1}) แล้ว ไม่อยู่ในทะเบียนและจะไม่ถูกจด (เอาออกได้ที่ด้านบนของหน้าตัวละคร)`);
+}
+/** A card whose name the persona description uses: likely the player's character. The one named first. */
+function personaSuggestion(cards, notSame = []) {
+    const desc = castKey(ctx().powerUserSettings?.persona_description ?? '');
+    if (!desc) return null;
+    const no = new Set(notSame);
+    let best = null;
+    for (const c of cards) {
+        if (no.has(castPair(c.id, 'player'))) continue;
+        let at = -1;
+        for (const n of [c.name, ...(c.aka ?? [])]) {
+            const k = castKey(n);
+            if ([...k].length < 2) continue;
+            const i = desc.indexOf(k);
+            if (i >= 0 && (at < 0 || i < at)) at = i;
+        }
+        if (at >= 0 && (!best || at < best.at)) best = { kind: 'player', card: c, at };
+    }
+    return best;
+}
+
 /** Hand edits from another chat's registry: this chat's own edit of a card wins; memory ids are mapped to the imported copies. */
 function mergeCastEdits(st, from, idMap) {
     const ce = castEditsOf(st);
@@ -3939,6 +3984,7 @@ function castCardHtml(c, { sent, byMem, status, open }) {
         ${icon('mh_cast_merge', 'fa-object-group', 'รวมกับตัวอื่น (เป็นคนเดียวกัน)')}
         ${c.lore ? '' : icon('mh_cast_tolore', 'fa-book', 'ส่งไป lorebook (ใช้ข้ามรูทได้)')}
         ${icon('mh_cast_mems', 'fa-list', 'ดูความจำที่ตัวนี้อยู่', open.mems)}
+        ${icon('mh_cast_player', 'fa-user', 'นี่คือตัวผู้เล่น ({{user}}): เอาออกจากทะเบียน')}
       </div>
       ${c.aka.length ? `<div class="mh_cast_aka">ชื่อเรียกอื่น: ${esc(c.aka.join(', '))}</div>` : ''}
       ${merged ? `<div class="mh_cast_aka">รวมมาจาก: ${merged}</div>` : ''}
@@ -3952,7 +3998,10 @@ function castCardHtml(c, { sent, byMem, status, open }) {
 
 function castSuggestHtml(list) {
     if (!list.length) return '';
-    const rows = list.map((x, i) => x.kind === 'similar'
+    const rows = list.map((x, i) => x.kind === 'player'
+        ? `<li data-i="${i}"><b>${esc(x.card.name)}</b> อาจเป็นตัวผู้เล่น <small>(ชื่ออยู่ในคำอธิบาย persona "${esc(ctx().name1)}")</small>
+           <span class="mh_btns"><span class="menu_button mh_sug_player">ใช่ ตัวผู้เล่น</span><span class="menu_button mh_sug_no">ไม่ใช่</span></span></li>`
+        : x.kind === 'similar'
         ? `<li data-i="${i}"><b>${esc(x.a.name)}</b> กับ <b>${esc(x.b.name)}</b> อาจเป็นตัวเดียวกัน <small>(ชื่อคล้ายกัน และ${placeMatch(x.a.place, x.b.place) ? 'อยู่ที่เดียวกัน' : 'บทบาทคล้ายกัน'})</small>
            <span class="mh_btns"><span class="menu_button mh_sug_into" data-to="a">รวมเป็น ${esc(x.a.name)}</span><span class="menu_button mh_sug_into" data-to="b">รวมเป็น ${esc(x.b.name)}</span><span class="menu_button mh_sug_no">คนละคน</span></span></li>`
         : `<li data-i="${i}"><b>${esc(x.card.name)}</b> อาจรับบทเดียวกับ <b>${esc(x.entry.title || x.entry.names?.[0] || '')}</b> ใน lorebook "${esc(x.entry.book)}" <small>(บทบาทและสถานที่ตรงกัน)</small>
@@ -4010,8 +4059,11 @@ async function openCast() {
         head.innerHTML = `${cards.length} ตัว${archived ? ` (เก็บเข้ากรุ ${archived})` : ''} · จากความจำ ${noted} ก้อน${older ? ` · ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร` : ''}`
             + (stale ? `<div class="mh_bad">lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว</div>` : '')
             + (lore.chatId === ctx().chatId && lore.books.length ? `<div>เทียบกับ lorebook: ${esc(lore.books.join(', '))}</div>` : '')
-            + (shared.length ? `<div class="mh_cast_aka">ชื่อเรียกที่หลายตัวใช้ร่วมกัน จึงไม่ใช้จับชื่อ: ${esc(shared.join(', '))}</div>` : '') + off;
+            + (shared.length ? `<div class="mh_cast_aka">ชื่อเรียกที่หลายตัวใช้ร่วมกัน จึงไม่ใช้จับชื่อ: ${esc(shared.join(', '))}</div>` : '')
+            + (playerAka().length ? `<div class="mh_cast_aka">ตัวผู้เล่น (${esc(ctx().name1)}) ในเรื่องถูกเรียกว่า: ${playerAka().map(n => `<span class="mh_cast_merged">${esc(n)} <a href="#" class="mh_player_del" data-n="${esc(n)}" title="ไม่ใช่ตัวผู้เล่น: กลับเข้าทะเบียน">เอาออก</a></span>`).join(' ')}</div>` : '') + off;
         suggestions = castSuggestions(reg, { lore: loreNow(), notSame: castEditsOf(st).notSame });
+        const me = personaSuggestion(cards, castEditsOf(st).notSame);
+        if (me) suggestions.unshift(me);
         root.querySelector('.mh_suggest_box').innerHTML = castSuggestHtml(suggestions);
         const f = castKey(filter);
         const is = {
@@ -4045,12 +4097,21 @@ async function openCast() {
             return;
         }
         if (t.closest('.mh_cast_tolore_all')) { if (await castManyToLoreDialog(cardsNow(), st.memories.length - 1)) { await refreshLore(true); draw(); } return; }
+        if (t.closest('.mh_player_del')) {
+            e.preventDefault();
+            const n = t.closest('.mh_player_del').dataset.n;
+            setPlayerAka(playerAka().filter(x => x !== n));
+            toast.info(`${n} กลับเข้าทะเบียนแล้ว`);
+            draw();
+            return;
+        }
         const sug = t.closest('.mh_cast_suggest li');
         if (sug) {
             const x = suggestions[Number(sug.dataset.i)];
             if (!x) return;
             const ce = castEditsOf(st);
-            if (t.closest('.mh_sug_no')) { ce.notSame.push(x.kind === 'similar' ? castPair(x.a.id, x.b.id) : castPair(x.card.id, `lore:${x.entry.id}`)); saveState(); }
+            if (t.closest('.mh_sug_no')) { ce.notSame.push(x.kind === 'similar' ? castPair(x.a.id, x.b.id) : x.kind === 'player' ? castPair(x.card.id, 'player') : castPair(x.card.id, `lore:${x.entry.id}`)); saveState(); }
+            else if (t.closest('.mh_sug_player')) markPlayer(x.card);
             else if (t.closest('.mh_sug_into')) { const into = t.closest('.mh_sug_into').dataset.to === 'a' ? x.a : x.b; castMerge(st, into === x.a ? x.b : x.a, into); toast.ok(`รวมเป็น ${into.name} แล้ว`); }
             else if (t.closest('.mh_sug_lore')) {
                 // the card takes the lorebook character's name and is linked to its entry from now on
@@ -4084,6 +4145,7 @@ async function openCast() {
         }
         if (t.closest('.mh_cast_pin')) { castEdit(st, card.id, { pinned: card.pinned ? undefined : true }); draw(); return; }
         if (t.closest('.mh_cast_hide')) { castEdit(st, card.id, { hidden: card.hidden ? undefined : true }); draw(); return; }
+        if (t.closest('.mh_cast_player')) { markPlayer(card); draw(); return; }
         if (t.closest('.mh_cast_mems')) { if (memsOpen.has(card.id)) memsOpen.delete(card.id); else memsOpen.add(card.id); draw(); return; }
         if (t.closest('.mh_cast_merge')) {
             const into = await askMergeInto(card, cardsNow());
@@ -4734,7 +4796,7 @@ function castPanelHtml(st) {
     const sent = lastInjection?.cast?.sent?.length ?? 0;
     const stale = cards.filter(c => c.loreState === 'stale').length;
     const older = castPending(st).length;
-    const rows = [`<div class="mh_tp_dim">${cards.length} ตัว${sent ? ` · เทิร์นล่าสุดส่ง ${sent} ตัว` : ''} · <a href="#" data-mh="cast">เปิดทะเบียน</a></div>`];
+    const rows = [`<div class="mh_tp_castrow"><div class="menu_button mh_tp_smallbtn" data-mh="cast"><i class="fa-solid fa-users"></i> เปิดทะเบียน</div><span class="mh_tp_dim">${cards.length} ตัว${sent ? ` · เทิร์นล่าสุดส่ง ${sent} ตัว` : ''}</span></div>`];
     if (!castInPrompt()) rows.push('<div class="mh_tp_dim">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม</div>');
     if (stale) rows.push(`<div class="mh_bad"><i class="fa-solid fa-book"></i> lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว <a href="#" data-mh="cast">ดู</a></div>`);
     if (older && castInPrompt()) rows.push(`<div class="mh_tp_dim">ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร ${busy ? '' : `<a href="#" data-mh="cast-build">สร้างจากความจำเดิม (~${Math.ceil(older / CAST_BATCH)} ครั้ง)</a>`}</div>`);
