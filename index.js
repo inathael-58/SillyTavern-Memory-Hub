@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.3'; // keep in sync with manifest.json
+const VERSION = '2.5.4'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -3447,7 +3447,7 @@ function refreshUi() {
         status = `ความจำ <b>${st.memories.length}</b> ก้อน${st.arcs.length ? ` · <b>${st.arcs.length}</b> ภาค` : ''} · สรุปแล้วถึงข้อความ <b>#${st.lastEnd}</b> · ยังไม่สรุป <b>${pending}</b> ข้อความ`;
         if (st.chain?.length) status += ` · ต่อมาจาก ${st.chain.length} แชทก่อนหน้า`;
         if (off) status += ` · <b>${OFF_TH[off]}</b>`;
-        if (busy) status += ' · <i class="fa-solid fa-spinner fa-spin"></i> กำลังทำงาน';
+        if (busy) status += ' · <i class="fa-solid fa-spinner mh_spin"></i> กำลังทำงาน';
         if (lastInjection) {
             const nArc = lastInjection.picked.filter(p => p.arc).length;
             const nSkip = lastInjection.arcSkipped?.length ?? 0;
@@ -4181,7 +4181,7 @@ function renderManagerHeader() {
     const held = new Set(st.arcs.flatMap(a => a.members));
     const loose = arcUnits(st).filter(m => !held.has(m.id)).length;
     const arcLine = st.arcs.length ? ` · <b>${st.arcs.length}</b> ภาค (ยังไม่เข้าภาค ${loose} ก้อน)` : '';
-    el.innerHTML = `ความจำ <b>${st.memories.length}</b> ก้อน${carried ? ` (จากแชทก่อน ${carried})` : ''}${imported ? ` (นำเข้า ${imported})` : ''}${arcLine} · สรุปแล้วถึง #${st.lastEnd} จาก ${len} ข้อความ${busy ? ' · <i class="fa-solid fa-spinner fa-spin"></i> กำลังทำงาน <a href="#" class="mh_cancel">หยุด</a>' : ''}`
+    el.innerHTML = `ความจำ <b>${st.memories.length}</b> ก้อน${carried ? ` (จากแชทก่อน ${carried})` : ''}${imported ? ` (นำเข้า ${imported})` : ''}${arcLine} · สรุปแล้วถึง #${st.lastEnd} จาก ${len} ข้อความ${busy ? ' · <i class="fa-solid fa-spinner mh_spin"></i> กำลังทำงาน <a href="#" class="mh_cancel">หยุด</a>' : ''}`
         + (gaps.length ? `<div class="mh_bad"><i class="fa-solid fa-triangle-exclamation"></i> ${esc(gapWarning(gaps))} <a href="#" class="mh_gap_fill">สรุปช่วงนี้</a> · <a href="#" class="mh_gap_skip">ไม่ต้องจำ</a></div>` : '');
     el.querySelector('.mh_gap_fill')?.addEventListener('click', async e => { e.preventDefault(); await chooseRangeDialog(); renderManagerList(); renderManagerHeader(); });
     el.querySelector('.mh_gap_skip')?.addEventListener('click', async e => { e.preventDefault(); await skipGaps(); renderManagerHeader(); });
@@ -4823,7 +4823,7 @@ function paintHubPanel(el) {
     const nextAt = st.lastEnd + s.chunkSize + s.keepRaw;
     let jobHtml;
     if (busy && job) {
-        jobHtml = `<div class="mh_tp_job"><i class="fa-solid fa-spinner fa-spin"></i>
+        jobHtml = `<div class="mh_tp_job"><i class="fa-solid fa-spinner mh_spin"></i>
           <b>${esc(job.label)}</b> ${esc(job.range ?? '')} <span class="mh_tp_dim">(${Math.min(job.done + 1, job.total || 1)}/${job.total || 1})</span>
           ${job.api ? `<br><span class="mh_tp_dim">ใช้ ${esc(job.api)}${job.attempts > 1 ? ` · API ลำดับ ${job.attempt}/${job.attempts}` : ''}</span>` : ''}
           <a href="#" data-mh="stop" class="mh_tp_stop">หยุด</a></div>`;
