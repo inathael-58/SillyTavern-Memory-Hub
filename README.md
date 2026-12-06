@@ -369,7 +369,7 @@ Memory Hub ใช้ร่วมกับระบบสรุปอื่นไ
 
 ใช้ [Chat Top Bar](https://github.com/inathael-58/TauriTavern-Chat-top-bar) 1.3.1 ขึ้นไป ระหว่างที่ Memory Hub กำลังทำงาน จะมีป้ายกะพริบข้างชื่อแชทบนแถบ (Legacy / เต็มจอ) หรือข้างชื่อบนเม็ด (Island) เช่น **สรุปความจำ 2/5** หรือ **รวมเป็นภาค** จบแล้วขึ้น **✓ จำแล้ว** หรือ **สรุปไม่สำเร็จ** แตะป้ายเพื่อเปิดแผงของ Memory Hub (2.1.7)
 
-สำหรับคนทำ extension: Memory Hub ส่ง event `memoryhub:status` บน `document` ทุกครั้งที่สถานะเปลี่ยน `detail` = `{ busy, kind, label, range, done, total, queued, chatId, last: { ok, text, at } }` (`kind`: `summary` · `arc` · `range` · `optimize` · `overview`) และอ่านสถานะปัจจุบันได้จาก `MemoryHub.status()`
+สำหรับคนทำ extension: Memory Hub ส่ง event `memoryhub:status` บน `document` ทุกครั้งที่สถานะเปลี่ยน `detail` = `{ busy, kind, label, range, done, total, queued, chatId, last: { ok, text, at }, icon, iconHtml }` (`icon` / `iconHtml` = ไอคอนที่เลือกไว้ในการตั้งค่า ป้ายบน Chat Top Bar จึงใช้ไอคอนเดียวกับปุ่มของ Memory Hub) (`kind`: `summary` · `arc` · `range` · `optimize` · `overview`) และอ่านสถานะปัจจุบันได้จาก `MemoryHub.status()`
 
 ### เมนูไม้กายสิทธิ์
 
