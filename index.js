@@ -34,7 +34,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.1.6'; // keep in sync with manifest.json
+const VERSION = '2.1.7'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 
@@ -987,7 +987,7 @@ function runSummaries({ force = false, quiet = false, keepRaw = null } = {}) {
         let failed = false;
         let progress = null;
         let chunk = null;
-        job = { label: 'สรุปข้อความ', done: 0, total: plannedChunks(force, keepRaw) };
+        job = { kind: 'summary', label: 'สรุปข้อความ', done: 0, total: plannedChunks(force, keepRaw) };
         renderTopbar();
         try {
             for (;;) {
@@ -2076,7 +2076,7 @@ async function optimizeImported({ onlyLong = true } = {}) {
     let done = 0;
     let progress = null;
     cancelRequested = false;
-    job = { label: 'จัดระเบียบที่นำเข้า', done: 0, total: batches.length };
+    job = { kind: 'optimize', label: 'จัดระเบียบที่นำเข้า', done: 0, total: batches.length };
     busy = (async () => {
         try {
             for (const [bi, batch] of batches.entries()) {
@@ -2133,7 +2133,7 @@ async function rebuildOverview() {
     if (cur.length) batches.push(cur);
     let overview = '';
     let progress = null;
-    job = { label: 'สร้างเรื่องย่อใหม่', done: 0, total: batches.length };
+    job = { kind: 'overview', label: 'สร้างเรื่องย่อใหม่', done: 0, total: batches.length };
     busy = (async () => {
         try {
             for (const [bi, batch] of batches.entries()) {
@@ -3046,7 +3046,7 @@ async function summarizeChosenRange(from, to) {
     if (chk.error) return toast.warn(chk.error);
     if (busy) return toast.info('กำลังทำงานอยู่');
     busy = (async () => {
-        job = { label: 'สรุปช่วงที่เลือก', done: 0, total: 1, range: `#${from}–#${to}` };
+        job = { kind: 'range', label: 'สรุปช่วงที่เลือก', done: 0, total: 1, range: `#${from}–#${to}` };
         rangeSize = chk.n;
         renderTopbar();
         try {
@@ -3458,7 +3458,7 @@ async function openManager() {
             if (guardBusy()) return;
             t.classList.add('fa-spin');
             try {
-                job = { label: 'สรุปช่วงนี้ใหม่', done: 0, total: 1, range: `#${m.start}–#${m.end}` };
+                job = { kind: 'range', label: 'สรุปช่วงนี้ใหม่', done: 0, total: 1, range: `#${m.start}–#${m.end}` };
                 busy = summarizeRange(m.start, m.end, { replaceId: m.id, updateOverview: false });
                 await busy;
                 const a = markArcStale(state(), m.id);
@@ -3669,7 +3669,39 @@ function applyBadgeLook(s) {
     set('--mh-badge-em', `${{ 9: 1, 11: 1.25, 13: 1.6 }[s.badgeSize] ?? 1}em`);
 }
 
+// ---------------------------------------------------------------- status for other extensions
+
+/** What Memory Hub is doing right now, for other extensions (Chat Top Bar's island shows a
+ *  blinking label from it). 'memoryhub:status' fires on document whenever it changes, and
+ *  MemoryHub.status() reads it at any time. */
+function hubStatus() {
+    const on = !!(busy && job);
+    return {
+        version: VERSION,
+        chatId: ctx().chatId ?? null,
+        busy: !!busy,
+        kind: on ? job.kind ?? 'summary' : null,   // summary | arc | range | optimize | overview
+        label: on ? job.label : busy ? 'กำลังทำงาน' : '',
+        range: on ? job.range ?? '' : '',
+        done: on ? Math.min(job.done, job.total || 1) : 0,
+        total: on ? job.total || 1 : 0,
+        queued,
+        last: lastJob ? { ok: !!lastJob.ok, text: lastJob.text, at: lastJob.at } : null,
+    };
+}
+
+let statusKey = '';
+function announceStatus() {
+    let st;
+    try { st = hubStatus(); } catch { return; }
+    const key = JSON.stringify(st);
+    if (key === statusKey) return;
+    statusKey = key;
+    document.dispatchEvent(new CustomEvent('memoryhub:status', { detail: st }));
+}
+
 function renderTopbar() {
+    try { announceStatus(); } catch (err) { console.warn(LOG, 'status', err); }
     renderWand();
     renderHubPopup();
     if (!ensureTopbar()) return;
@@ -3967,6 +3999,7 @@ function watchVersion() {
 jQuery(() => {
     // สีที่อ่านออกเสมอ: แผงข้อมูลทึบ สีเน้นตัดกับพื้นจริง (ดู theme-palette.js)
     try { installThemePalette({ prefix: 'mhub', colors: { 'ok-text': '#3fb950', 'bad-text': '#e5484d', 'warn-text': '#f5a524' } }); } catch (err) { console.warn('[Memory Hub] theme palette', err); }
+    globalThis.MemoryHub = { version: VERSION, status: hubStatus };
     try {
         settings();
         renderSettings();
@@ -3980,7 +4013,7 @@ jQuery(() => {
         if (E.APP_READY) eventSource.on(E.APP_READY, () => renderTopbar());
         renderWand();
         // the Top Info Bar may load after us, or be switched on/off later
-        setInterval(() => { if (settings().topbar || hubPop) renderTopbar(); else renderWand(); }, 2000);
+        setInterval(() => { if (settings().topbar || hubPop) renderTopbar(); else { renderWand(); announceStatus(); } }, 2000);
         eventSource.on(E.MESSAGE_DELETED, () => reconcile({ announce: true }));
         eventSource.on(E.CHAT_CHANGED, () => {
             clearPrompts();

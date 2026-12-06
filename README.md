@@ -286,6 +286,12 @@ Memory Hub ใช้ร่วมกับระบบสรุปอื่นไ
   - ช่อง **ไม่ต้องจำ: แชทนี้ / บอทนี้ทุกแชท**
   - ปุ่ม **สรุปเดี๋ยวนี้**, **สรุป + ขึ้นแชทใหม่**, **คลังความจำ**, **ส่งอะไรไปล่าสุด**
 
+### บน Chat Top Bar แบบ Island
+
+ใช้ [Chat Top Bar](https://github.com/inathael-58/TauriTavern-Chat-top-bar) 1.3.0 ขึ้นไปแบบ Island (เม็ดลอยกลางจอ) ระหว่างที่ Memory Hub กำลังทำงาน เม็ดจะมีป้ายกะพริบข้างชื่อ เช่น **สรุปความจำ 2/5** หรือ **รวมเป็นภาค** จบแล้วขึ้น **✓ จำแล้ว** หรือ **สรุปไม่สำเร็จ** แตะป้ายเพื่อเปิดแผงของ Memory Hub (2.1.7)
+
+สำหรับคนทำ extension: Memory Hub ส่ง event `memoryhub:status` บน `document` ทุกครั้งที่สถานะเปลี่ยน `detail` = `{ busy, kind, label, range, done, total, queued, chatId, last: { ok, text, at } }` (`kind`: `summary` · `arc` · `range` · `optimize` · `overview`) และอ่านสถานะปัจจุบันได้จาก `MemoryHub.status()`
+
 ### เมนูไม้กายสิทธิ์
 
 ไม่ได้ใช้แถบด้านบนก็เปิดแผงเดียวกันได้: กดเมนูไม้กายสิทธิ์ (🪄 ข้างช่องพิมพ์) → **Memory Hub** (2.1.6)
