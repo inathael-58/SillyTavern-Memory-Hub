@@ -15,6 +15,9 @@
  *      model choosing where the part of the story ends. Arcs are recalled like
  *      memories, and the story-so-far is written again from the arcs each time
  *      one is made, so it cannot drift over hundreds of rewrites.
+ *   5. Cast registry (2.2): the same summary call notes what changed for each
+ *      character (mem.cast); the registry is folded from those notes, and each
+ *      turn only the cards of the characters being talked about are sent.
  *
  * Everything lives in the chat's metadata. SillyTavern copies metadata into
  * branches; reconcile() then drops the memories past the branch point and
@@ -25,7 +28,7 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, arcBounds, blockKind, clampCut, cleanKeys, cleanText, estimateArcs, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, arcBounds, blockKind, castCardText, castKey, clampCut, cleanKeys, cleanText, estimateArcs, foldCast, matchCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
 import { allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
@@ -34,9 +37,10 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.1.7'; // keep in sync with manifest.json
+const VERSION = '2.2.0'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
+const KEY_CAST = 'memory_hub_cast';
 
 // ---------------------------------------------------------------- prompts
 
@@ -98,6 +102,7 @@ Answer in exactly this format and nothing else:
 </overview>`;
 
 const RECALL_TEMPLATE_V1 = '[Memories from earlier in the story that matter now]\n{{memories}}';
+const CAST_HEADER = '[Characters in this scene: how this story has changed them so far. Where a line differs from the lorebook, the line is newer.]';
 const RECALL_TEMPLATE = '[Memories from earlier in the story that matter now. Older ones may be outdated: when one conflicts with the story so far or a newer memory, the newer one wins.]\n{{memories}}';
 
 const DEFAULTS = Object.freeze({
@@ -123,6 +128,9 @@ const DEFAULTS = Object.freeze({
     arcRecall: 1,           // arcs recalled per turn, on top of the memories
     arcWords: 250,          // arc length for 10 memories; grows with the arc and with the memory length
     arcBudget: 800,         // tokens per recalled arc of the standard size
+    castEnabled: true,      // cast registry: notes per character, cards for the ones in the scene
+    castBudget: 1200,       // tokens for the cards sent per turn (no limit on how many cards)
+    noCastBots: {},         // 'group:<id>' -> true: no cast registry (characters use the memhub-nocast card tag)
     style: 'modules',       // modules | custom
     defaultModules: null,   // module ids for bots without a choice; null = relationship (solo) / ensemble+story (group)
     botModules: {},         // 'group:<id>' -> module ids (characters keep theirs as tags on the card)
@@ -496,6 +504,131 @@ function toggleOff(scope, on) {
     refreshUi();
 }
 
+// ---------------------------------------------------------------- cast registry (ทะเบียนตัวละคร)
+//
+// On by default. Off for one bot by the card tag memhub-nocast (travels with
+// the card like memhub-off), for a group in this install's settings.
+
+const NOCAST_TAG = 'memhub-nocast';
+function botNoCast() {
+    const key = botKey();
+    if (!key) return false;
+    if (settings().noCastBots?.[key]) return true;
+    return botTagNames().some(t => lc(t) === NOCAST_TAG);
+}
+function setBotNoCast(on) {
+    const key = botKey();
+    if (!key) { toast.warn('เปิดแชทก่อน'); return false; }
+    const s = settings();
+    const ch = currentChar();
+    if (ch) {
+        const has = botTagNames().filter(t => lc(t) === NOCAST_TAG);
+        if (on && !has.length) applyCardTags(ch, [NOCAST_TAG], [], { quiet: true });
+        if (!on && has.length) applyCardTags(ch, [], has, { quiet: true });
+    }
+    if (on && !ch) s.noCastBots[key] = true; else delete s.noCastBots[key];
+    saveSettings();
+    return true;
+}
+/** Is the cast registry kept and sent in this chat? */
+const castOn = () => !!settings().castEnabled && !botNoCast();
+/** The built-in prompt asks for cast lines; a prompt written by hand does not. */
+const castInPrompt = () => castOn() && !(settings().style === 'custom' && String(settings().prompt ?? '').trim());
+/** A single-character bot already has its card; a group, a narrator or a world card lists everyone. */
+const castSelf = () => !isGroup() && !activeModules().some(m => m.id === 'ensemble');
+const castExclude = () => { const c = ctx(); return [c.name1, castSelf() ? c.name2 : ''].filter(Boolean); };
+
+let castCache = { chatId: null, sig: '', reg: null };
+/** The registry, folded from the memories' cast notes (kept until they change). */
+function castRegistry(st = state()) {
+    if (!st) return null;
+    const sig = `${castExclude().join('|')}#${st.memories.map(m => (m.cast ? `${m.id}:${m.ts}` : '')).join(',')}#${JSON.stringify(st.castEdits ?? {})}`;
+    if (castCache.chatId === ctx().chatId && castCache.sig === sig) return castCache.reg;
+    const reg = foldCast(st.memories, { exclude: castExclude(), merges: st.castEdits?.merges, edits: st.castEdits?.edits });
+    castCache = { chatId: ctx().chatId, sig, reg };
+    return reg;
+}
+/** A card with nothing to say beyond its name is not worth a line. */
+const castHasText = c => !!(c.role || c.look || c.voice || c.now || c.ties || c.gone);
+
+/** The cards of the characters in `text` (in order of their last mention), for the summary call. */
+function castKnown(text, max = 40) {
+    const reg = castRegistry();
+    if (!reg?.cards.length) return '';
+    const byId = new Map(reg.cards.map(c => [c.id, c]));
+    const hits = [...matchCast(reg, text).entries()].sort((a, b) => b[1] - a[1]).slice(0, max);
+    const lines = hits.map(([id]) => byId.get(id)).filter(Boolean).map(c => castCardText(c, { full: true }));
+    return lines.length ? `KNOWN CHARACTERS (use these exact names; write only what is new or changed):\n${lines.join('\n')}` : '';
+}
+
+/**
+ * A note about a known character the chunk never names is dropped: a model
+ * asked for the cast sometimes lists everyone it remembers. A new character is
+ * kept, since one without a name yet is labelled by a description the text may
+ * word differently.
+ */
+function castKeep(cast, body) {
+    const text = String(body ?? '').normalize('NFC').toLowerCase();
+    const reg = castRegistry();
+    if (!reg?.cards.length) return cast ?? [];
+    const named = n => { const k = castKey(n); return k.length >= 2 && text.includes(k); };
+    const hit = matchCast(reg, text);
+    return (cast ?? []).filter(d => {
+        const id = reg.keys.get(castKey(d.name)) ?? (d.was ? reg.keys.get(castKey(d.was)) : undefined);
+        return id === undefined || hit.has(id) || named(d.name) || (d.aka ?? []).some(named);
+    });
+}
+
+/**
+ * The cards to send this turn: characters named in the recent messages, newest
+ * mention first. No limit on how many, only the token budget: everyone gets a
+ * short line first, then the ones named in the last message get their full card
+ * while the budget allows. Their names and aliases also widen memory recall.
+ * @param {string[]} recent message texts, oldest first
+ */
+async function selectCast(st, recent) {
+    const out = { text: '', tokens: 0, sent: [], skipped: [], aliases: [] };
+    if (!castOn()) return out;
+    const reg = castRegistry(st);
+    if (!reg?.cards.length) return out;
+    const byId = new Map(reg.cards.map(c => [c.id, c]));
+    const all = recent.join('\n');
+    const hits = matchCast(reg, all);
+    if (!hits.size) return out;
+    const inLast = matchCast(reg, recent[recent.length - 1] ?? '');
+    const order = [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => byId.get(id)).filter(c => c && !c.hidden);
+    const lower = all.normalize('NFC').toLowerCase();
+    for (const c of order) for (const n of [c.name, ...c.aka]) if (!lower.includes(castKey(n))) out.aliases.push(n);
+
+    const budget = settings().castBudget;
+    let used = await countTokens(CAST_HEADER);
+    const items = [];
+    for (const c of order.filter(castHasText)) {
+        const short = castCardText(c, { full: false });
+        const t = await countTokens(short);
+        if (used + t > budget) { out.skipped.push(c.name); continue; }
+        used += t;
+        items.push({ c, short, t, full: false, want: inLast.has(c.id) });
+    }
+    // full cards for the characters named in the last message, then for the rest, while there is room
+    for (const pass of [true, false]) {
+        for (const it of items) {
+            if (it.full || it.want !== pass) continue;
+            const long = castCardText(it.c, { full: true });
+            if (long === it.short) continue;
+            const t = await countTokens(long);
+            if (used - it.t + t > budget) continue;
+            used += t - it.t;
+            Object.assign(it, { short: long, t, full: true });
+        }
+    }
+    if (!items.length) return out;
+    out.text = `${CAST_HEADER}\n${items.map(it => it.short).join('\n')}`;
+    out.tokens = used;
+    out.sent = items.map(it => ({ id: it.c.id, name: it.c.name, full: it.full, why: inLast.has(it.c.id) ? 'ข้อความล่าสุด' : 'ข้อความก่อนหน้า' }));
+    return out;
+}
+
 /** This chat already has a story summary from somewhere else: do not send ours too. */
 function setWithOther(on) {
     const st = state();
@@ -555,7 +688,8 @@ function wordBudget({ boost, size } = {}) {
     const overview = s.overviewWords + extra.overview;
     // Thai runs 3-5 tokens a word and "thinking" models spend part of the budget
     // on reasoning; the limit only caps the answer, it costs nothing unused
-    const response = Math.max(s.responseLength, Math.ceil((memory + (s.overviewEnabled ? overview : 0)) * 5 + 400));
+    // cast lines: a few per memory, ~200 words in a crowded scene
+    const response = Math.max(s.responseLength, Math.ceil((memory + (s.overviewEnabled ? overview : 0) + (castInPrompt() ? 200 : 0)) * 5 + 400));
     // models cannot count Thai words, so the length is also given as a number of bullets
     const bullets = Math.min(Math.round(10 * Math.max(1, scale)), Math.max(4, Math.round(memory / 22)));
     // longer memories need a bigger recall budget to fit the same number of them
@@ -760,7 +894,7 @@ function fill(template, withOverview) {
 function summaryTemplate() {
     const s = settings();
     if (s.style === 'custom' && String(s.prompt ?? '').trim()) return s.prompt;
-    return buildPrompt(activeModules(), { group: isGroup() });
+    return buildPrompt(activeModules(), { group: isGroup(), cast: castInPrompt() ? { self: castSelf() } : null });
 }
 
 /**
@@ -788,6 +922,8 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
     const parts = [];
     if (withOverview) parts.push(`PREVIOUS OVERVIEW:\n${st.overview.trim() || '(none yet — this is the start of the story)'}`);
     if (prev) parts.push(`PREVIOUS MEMORY (for continuity, do not repeat it):\n${memoryBlock(prev)}`);
+    const withCast = castInPrompt();
+    if (withCast) { const known = castKnown(body); if (known) parts.push(known); }
     // the preset route sends the messages as chat turns instead of this transcript;
     // hidden messages are not chat turns, so a range with any goes the plain way
     const hasHidden = ctx().chat.slice(start, end + 1).some(m => m?.is_system && isStory(m));
@@ -804,14 +940,16 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
 
     const parsed = parseSummary(raw);
     const keys = cleanKeys(parsed.keys, mainNames());
+    // the memory's cast notes ([] = asked, nothing new): the registry is folded from them
+    const cast = withCast ? { cast: castKeep(parsed.cast, body), where: parsed.where || undefined } : {};
     const cur = state();
     let mem;
     if (replaceId) {
         mem = cur.memories.find(m => m.id === replaceId);
-        if (mem) Object.assign(mem, { title: parsed.title || mem.title, keys: keys.length ? keys : mem.keys, text: parsed.text, ts: Date.now(), truncated: partial || undefined, blocked: undefined, gentle: gentle || undefined });
+        if (mem) Object.assign(mem, { title: parsed.title || mem.title, keys: keys.length ? keys : mem.keys, text: parsed.text, ts: Date.now(), truncated: partial || undefined, blocked: undefined, gentle: gentle || undefined, ...cast });
     }
     if (!mem) {
-        mem = { id: uid(), start, end, title: parsed.title || `#${start}–#${end}`, keys, text: parsed.text, pinned: false, source: 'auto', ts: Date.now(), ...(partial ? { truncated: true } : {}), ...(gentle ? { gentle: true } : {}) };
+        mem = { id: uid(), start, end, title: parsed.title || `#${start}–#${end}`, keys, text: parsed.text, pinned: false, source: 'auto', ts: Date.now(), ...(partial ? { truncated: true } : {}), ...(gentle ? { gentle: true } : {}), ...cast };
         cur.memories.push(mem);
         cur.memories.sort((a, b) => (a.start - b.start) || (a.ts - b.ts));
         cur.lastEnd = Math.max(cur.lastEnd, end);
@@ -1616,6 +1754,7 @@ function clearPrompts() {
     const c = ctx();
     c.setExtensionPrompt(KEY_OVERVIEW, '', 0, 0);
     c.setExtensionPrompt(KEY_RECALL, '', 0, 0);
+    c.setExtensionPrompt(KEY_CAST, '', 0, 0);
 }
 
 function place(key, value, where, depth) {
@@ -1821,7 +1960,14 @@ async function intercept(chat, _contextSize, _abort, type) {
 
     // 3. recall
     const recent = full.filter(m => !m.is_system).slice(-Math.max(1, s.queryDepth));
-    const query = recent.map(m => cleanText(m.mes, 4000)).join('\n');
+    const recentText = recent.map(m => cleanText(m.mes, 4000));
+    let query = recentText.join('\n');
+
+    // 3a. cast: cards of the characters being talked about; their other names widen recall
+    const cast = await selectCast(st, recentText);
+    if (cast.text) place(KEY_CAST, cast.text, s.recallPosition, s.recallDepth);
+    if (cast.aliases.length) query += `\n${cast.aliases.join(' ')}`;
+
     const { picked, arcs, arcSkipped, why, pinnedTokens, budget } = await selectRecall(st, query);
     let recallText = '';
     if (picked.length || arcs.length) {
@@ -1847,6 +1993,7 @@ async function intercept(chat, _contextSize, _abort, type) {
         ],
         // arcs that matched but did not fit their budget (shown in the library and "sent last")
         arcSkipped: arcSkipped.map(a => ({ ...a, why: why.get(a.id) ?? [] })),
+        cast: { text: cast.text, tokens: cast.tokens, sent: cast.sent, skipped: cast.skipped, aliases: cast.aliases },
     };
     if (lastInjection.trimmedTokens === null) {
         const li = lastInjection;
@@ -2607,6 +2754,12 @@ function renderSettings() {
           ${numberRow('mh_budget', 'งบโทเคนของความจำที่ดึง', 'รวมทุกก้อนที่ดึงมา (ไม่นับเรื่องย่อ) ขยายตามโมดูลถ้าเปิดไว้ ก้อนที่ปักหมุดและก้อนล่าสุดใส่เสมอแม้เกินงบ', 100, 8000)}
           ${numberRow('mh_qdepth', 'ดูบริบทจากข้อความล่าสุด (ข้อความ)', 'ใช้ข้อความล่าสุดกี่ข้อความเป็นตัวตัดสินว่าอะไรเกี่ยวข้อง', 1, 20)}
 
+          <h4>ทะเบียนตัวละคร</h4>
+          <small class="mh_hint">ตอนสรุป AI จดว่าตัวละครแต่ละตัวเป็นใคร และตอนนี้เป็นยังไง ทุกเทิร์นส่งการ์ดเฉพาะตัวที่ถูกพูดถึง และใช้ชื่อเรียกอื่นช่วยดึงความจำ ไม่เรียก API เพิ่ม</small>
+          <label class="checkbox_label"><input type="checkbox" id="mh_cast"> ใช้ทะเบียนตัวละคร</label>
+          <label class="checkbox_label" title="แปะแท็ก memhub-nocast ให้การ์ด (ติดไปกับไฟล์การ์ด)"><input type="checkbox" id="mh_nocast_bot"> ไม่ใช้กับบอทนี้</label>
+          ${numberRow('mh_castbudget', 'งบโทเคนการ์ดตัวละคร', 'ต่อเทิร์น ไม่จำกัดจำนวนการ์ด ทุกตัวที่ถูกพูดถึงได้อย่างน้อยหนึ่งบรรทัดก่อน แล้วตัวที่ถูกพูดถึงในข้อความล่าสุดได้การ์ดเต็ม', 200, 8000)}
+
           <h4>API ที่ใช้สรุป (เรียงตามลำดับ ตัวแรกพังจะใช้ตัวถัดไป)</h4>
           <div id="mh_sources" class="mh_sources"></div>
           <div class="mh_btns"><div class="menu_button" id="mh_src_add"><i class="fa-solid fa-plus"></i> เพิ่ม API สำรอง</div></div>
@@ -2696,6 +2849,9 @@ function renderSettings() {
     bindNum('#mh_arcrecall', 'arcRecall', 0, 5);
     bindNum('#mh_arcbudget', 'arcBudget', 100, 8000);
     bindNum('#mh_budget', 'recallBudget', 100, 8000);
+    bindCheck('#mh_cast', 'castEnabled');
+    bindNum('#mh_castbudget', 'castBudget', 200, 8000);
+    $('#mh_nocast_bot').on('change', function () { if (setBotNoCast(this.checked)) toast.info(this.checked ? `ไม่ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว` : `ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว`); refreshUi(); });
     bindNum('#mh_qdepth', 'queryDepth', 1, 20);
     bindNum('#mh_timeout', 'timeoutSec', 15, 600);
     bindNum('#mh_ovdepth', 'overviewDepth', 0, 50);
@@ -2923,6 +3079,7 @@ function refreshUi() {
     const off = st ? offReason(st) : '';
     if (off) $('#mh_mode_hint').text(`${OFF_TH[off]}: ไม่สรุปเอง ไม่ถาม และไม่เตือน (กด "สรุปตอนนี้" เองได้)`);
     $('#mh_off_chat').prop({ checked: !!st?.off, disabled: !st });
+    $('#mh_nocast_bot').prop({ checked: !!st && botNoCast(), disabled: !st || !s.castEnabled });
     $('#mh_other_chat').prop({ checked: !!st?.withOther, disabled: !st });
     $('#mh_off_bot').prop({ checked: !!st && botOff(), disabled: !st });
     $('#mh_off_botname').text(st ? `(${botName()}${currentChar() ? ' · เป็นแท็ก memhub-off บนการ์ด' : ''})` : '');
@@ -3123,15 +3280,84 @@ async function showLastInjection() {
     if (!li) return toast.info('ยังไม่มีการส่งข้อความตั้งแต่เปิดแชทนี้ ลองส่งหรือ swipe หนึ่งครั้ง');
     const rows = li.picked.map(p => `<li>${p.arc ? '<i class="fa-solid fa-book"></i> ภาค: ' : ''}<b>${esc(p.title)}</b> <small>${esc(p.why.join(' · '))}</small></li>`).join('')
         + (li.arcSkipped ?? []).map(a => `<li class="mh_skip"><i class="fa-solid fa-book"></i> ภาค: <b>${esc(a.title)}</b> <small>เกี่ยวข้อง (${esc(a.why.join(' · '))}) แต่ยาว ~${a.tokens} โทเคน เกินงบดึงภาคที่เหลือ ~${a.room} จึงไม่ได้ส่ง</small></li>`).join('');
+    const cs = li.cast ?? { sent: [], skipped: [], aliases: [] };
+    const castRows = cs.sent.length || cs.skipped.length ? `<h4>การ์ดตัวละครที่ส่ง (${cs.sent.length})</h4><ul>
+        ${cs.sent.map(x => `<li><b>${esc(x.name)}</b> <small>${x.full ? 'การ์ดเต็ม' : 'บรรทัดเดียว'} · ถูกพูดถึงใน${esc(x.why)}</small></li>`).join('')}
+        ${cs.skipped.length ? `<li class="mh_skip">เกินงบ ไม่ได้ส่ง: ${esc(cs.skipped.join(', '))} <small>(เพิ่ม "งบโทเคนการ์ดตัวละคร" ในการตั้งค่า)</small></li>` : ''}
+      </ul>${cs.aliases.length ? `<small>ใช้ชื่อเรียกอื่นช่วยค้นความจำ: ${esc(cs.aliases.join(', '))}</small>` : ''}` : '';
     const html = `<div class="mh_preview">
       <h3>สิ่งที่ Memory Hub ใส่ใน prompt ล่าสุด</h3>
       <p>ไม่ส่งข้อความที่สรุปแล้ว <b>${li.trimmed}</b> ข้อความ (${li.trimmedTokens === null ? 'กำลังนับโทเคน…' : `~${li.trimmedTokens} โทเคน`}) ·
-         เรื่องย่อ <b>${li.overviewTokens}</b> โทเคน · ความจำที่ดึง <b>${li.recallTokens}</b> โทเคน</p>
+         เรื่องย่อ <b>${li.overviewTokens}</b> โทเคน · ความจำที่ดึง <b>${li.recallTokens}</b> โทเคน${li.cast?.text ? ` · การ์ดตัวละคร <b>${li.cast.tokens}</b> โทเคน` : ''}</p>
       ${rows ? `<h4>ความจำและภาคที่ถูกเลือก (เหตุผล)</h4><ul>${rows}</ul>` : ''}
+      ${castRows}
       ${li.overviewText ? `<h4>เรื่องย่อ</h4><pre>${esc(li.overviewText)}</pre>` : ''}
       ${li.recallText ? `<h4>ความจำ</h4><pre>${esc(li.recallText)}</pre>` : ''}
+      ${li.cast?.text ? `<h4>การ์ดตัวละคร</h4><pre>${esc(li.cast.text)}</pre>` : ''}
     </div>`;
     await new Popup(html, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true }).show();
+}
+
+// ---------------------------------------------------------------- cast registry view
+
+const CAST_PAGE = 60;
+const CAST_FIELDS_TH = [['role', 'บทบาท'], ['look', 'หน้าตา'], ['voice', 'วิธีพูด'], ['place', 'อยู่ที่'], ['now', 'ตอนนี้'], ['ties', 'ความสัมพันธ์']];
+
+function castCardHtml(c, sent, byMem) {
+    const where = id => { const m = byMem.get(id); return !m ? '' : m.end >= 0 ? `#${m.start}–#${m.end}` : m.title; };
+    const badges = [
+        c.origin === 'new' ? 'สร้างในเรื่องนี้' : c.origin === 'canon' ? 'ตามต้นฉบับ' : '',
+        c.tier === 'major' ? 'ตัวสำคัญ' : c.tier === 'minor' ? 'ตัวประกอบ' : '',
+        c.gone === 'dead' ? 'เสียชีวิตแล้ว' : c.gone === 'left' ? 'ออกจากเรื่องแล้ว' : '',
+    ].filter(Boolean).map(b => `<span class="mh_trunc mh_soft">${esc(b)}</span>`).join(' ');
+    const rows = CAST_FIELDS_TH.filter(([f]) => c[f]).map(([f, th]) => `<div class="mh_cast_row"><span class="mh_cast_label">${th}</span> ${esc(c[f])}</div>`).join('');
+    const seen = c.seen > 1 ? `ออกฉาก ${c.seen} ก้อน · ครั้งแรก ${esc(where(c.first))} · ล่าสุด ${esc(where(c.last))}` : `ออกฉากที่ ${esc(where(c.first))}`;
+    return `<div class="mh_card mh_cast${sent ? ' mh_recalled' : ''}">
+      <div class="mh_card_head"><span class="mh_cast_name">${esc(c.name)}</span> ${badges}</div>
+      ${c.aka.length ? `<div class="mh_cast_aka">ชื่อเรียกอื่น: ${esc(c.aka.join(', '))}</div>` : ''}
+      ${rows || '<div class="mh_cast_row mh_cast_aka">ยังไม่มีรายละเอียด</div>'}
+      <div class="mh_arc_meta">${seen}</div>
+      ${sent ? `<small class="mh_tag">ถูกส่งในเทิร์นล่าสุด (${sent.full ? 'การ์ดเต็ม' : 'บรรทัดเดียว'})</small>` : ''}
+    </div>`;
+}
+
+/** The registry, read-only for now: who is who, how they are now, when they were last seen. */
+async function openCast() {
+    const st = state();
+    if (!st) return toast.warn('เปิดแชทก่อน');
+    const { Popup, POPUP_TYPE } = ctx();
+    const reg = castRegistry(st);
+    const cards = reg?.cards ?? [];
+    const noted = st.memories.filter(m => Array.isArray(m.cast)).length;
+    const older = st.memories.filter(m => m.source === 'auto' && !Array.isArray(m.cast) && String(m.text ?? '').trim()).length;
+    const root = document.createElement('div');
+    root.className = 'mh_manager mh_castmgr';
+    const status = !castOn()
+        ? `<div class="mh_bad">ทะเบียนตัวละครปิดอยู่${botNoCast() ? ' สำหรับบอทนี้' : ''} (เปิดได้ที่ Extensions → Memory Hub → ทะเบียนตัวละคร)</div>`
+        : !castInPrompt() ? '<div class="mh_bad">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม (ใช้แบบโมดูลเพื่อให้จด)</div>' : '';
+    root.innerHTML = `
+      <h3><i class="fa-solid fa-users"></i> ตัวละครในแชทนี้</h3>
+      <div class="mh_mgr_status">${cards.length} ตัว · จากความจำ ${noted} ก้อน${older ? ` · ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร` : ''}${status}</div>
+      <div class="mh_list_head"><b>ค้นหา</b> <input class="text_pole mh_search" placeholder="ชื่อ ชื่อเรียกอื่น บทบาท…"></div>
+      <div class="mh_list"></div>`;
+    const sent = new Map((lastInjection?.cast?.sent ?? []).map(x => [x.id, x]));
+    const byMem = new Map(st.memories.map(m => [m.id, m]));
+    let shown = CAST_PAGE;
+    let filter = '';
+    const list = root.querySelector('.mh_list');
+    const draw = () => {
+        const f = castKey(filter);
+        const match = c => !f || [c.name, ...c.aka, c.role, c.now, c.place].some(x => castKey(x).includes(f));
+        // sent last turn on top, then the most recently seen
+        const rows = cards.filter(match).sort((a, b) => (sent.has(b.id) - sent.has(a.id)) || (b.lastIdx - a.lastIdx));
+        list.innerHTML = rows.slice(0, shown).map(c => castCardHtml(c, sent.get(c.id), byMem)).join('')
+            + (rows.length > shown ? `<div class="menu_button mh_more">แสดงเพิ่มอีก ${Math.min(CAST_PAGE, rows.length - shown)} (เหลือ ${rows.length - shown})</div>` : '')
+            || `<div class="mh_empty">${f ? 'ไม่พบ' : 'ยังไม่มีตัวละครในทะเบียน ทะเบียนจะเติมเองทุกครั้งที่สรุปความจำก้อนใหม่'}</div>`;
+    };
+    draw();
+    root.querySelector('.mh_search').addEventListener('input', e => { filter = e.target.value; shown = CAST_PAGE; draw(); });
+    root.addEventListener('click', e => { if (e.target instanceof Element && e.target.closest('.mh_more')) { shown += CAST_PAGE; draw(); } });
+    await new Popup(root, POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'ปิด' }).show();
 }
 
 // ---------------------------------------------------------------- memory manager
@@ -3309,6 +3535,7 @@ async function openManager() {
         <div class="menu_button mh_do_import"><i class="fa-solid fa-file-import"></i> นำเข้า</div>
         <div class="menu_button mh_do_optimize"><i class="fa-solid fa-broom"></i> จัดระเบียบที่นำเข้า (AI)</div>
         <div class="menu_button mh_do_arcs" title="รวมความจำที่ยังไม่เข้าภาคเป็นภาค (ต้องมีอย่างน้อยครึ่งภาค) และสร้างภาคที่ค้างใหม่"><i class="fa-solid fa-layer-group"></i> รวมเป็นภาค</div>
+        <div class="menu_button mh_do_cast" title="ทะเบียนตัวละคร: ใครเป็นใคร ตอนนี้เป็นยังไง สร้างจากความจำ"><i class="fa-solid fa-users"></i> ตัวละคร</div>
         <div class="menu_button mh_do_rebuild"><i class="fa-solid fa-book-open"></i> สร้างเรื่องย่อใหม่</div>
         <div class="menu_button mh_do_carry"><i class="fa-solid fa-forward"></i> เริ่มแชทใหม่ต่อเรื่อง</div>
         <div class="menu_button mh_do_export"><i class="fa-solid fa-file-export"></i> ส่งออก</div>
@@ -3426,6 +3653,7 @@ async function openManager() {
             return;
         }
         if (t.closest('.mh_do_export')) { await exportDialog(); return; }
+        if (t.closest('.mh_do_cast')) { await openCast(); return; }
         if (t.closest('.mh_do_carry')) { await popup?.completeCancelled(); await continueInNewChat(); return; }
         if (t.closest('.mh_do_reset')) {
             const ok = await ctx().callGenericPopup('ลบความจำ ภาค และเรื่องย่อทั้งหมดของแชทนี้? (ข้อความในแชทไม่ถูกลบ ข้อความเก่าจะกลับไปถูกส่งแบบเต็มจนกว่าจะสรุปใหม่)', ctx().POPUP_TYPE.CONFIRM);
@@ -3896,6 +4124,11 @@ function registerCommands() {
         name: 'memhub-arcs',
         callback: async () => { if (!state()) toast.warn('เปิดแชทก่อน'); else await runArcs({ force: true }); return ''; },
         helpString: 'Memory Hub: รวมความจำที่ยังไม่เข้าภาคเป็นภาค (ต้องมีอย่างน้อยครึ่งภาค) และสร้างภาคที่ค้างใหม่',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'memhub-cast',
+        callback: async () => { await openCast(); return ''; },
+        helpString: 'Memory Hub: เปิดทะเบียนตัวละครของแชทนี้ (ใครเป็นใคร ตอนนี้เป็นยังไง)',
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'memhub-export',

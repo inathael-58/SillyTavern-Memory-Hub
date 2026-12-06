@@ -103,6 +103,9 @@ export function parseSummary(raw) {
 
     const memMatch = /<memory>([\s\S]*?)(?:<\/memory>|$)/i.exec(txt);
     let body = (memMatch ? memMatch[1] : txt).trim();
+    // the cast registry's lines come off first, so they never end up in the memory's text
+    const castPart = takeCast(body);
+    body = castPart.rest;
 
     let title = '';
     let keys = [];
@@ -124,7 +127,219 @@ export function parseSummary(raw) {
     body = body.replace(/^\s*(?:summary|สรุป)\s*[:：]\s*/im, '').trim();
     if (facts) body = `- ${facts}\n${body}`.trim();
 
-    return { title: title.slice(0, 120), keys: [...new Set(keys)].slice(0, 12), text: body, overview };
+    return { title: title.slice(0, 120), keys: [...new Set(keys)].slice(0, 12), text: body, overview, cast: castPart.cast, where: castPart.where };
+}
+
+// ---------------------------------------------------------------- cast registry (ทะเบียนตัวละคร)
+//
+// Each memory carries what changed for the characters in its stretch of the
+// story (mem.cast, a "delta"). The registry is never stored: it is folded from
+// those deltas in story order, so a branch, a deleted memory or a memory
+// summarized again leaves the registry right by itself.
+
+/** A name in the form used to compare names. */
+export const castKey = name => String(name ?? '')
+    .normalize('NFC')
+    .replace(/^[\s"'“”‘’(*_]+|[\s"'“”‘’)*_.。,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+
+// field names the model may use, to ours
+const CAST_FIELD = {
+    name: 'name', ชื่อ: 'name',
+    was: 'was', เดิม: 'was', formerly: 'was',
+    aka: 'aka', alias: 'aka', aliases: 'aka', 'also known as': 'aka', ชื่อเรียก: 'aka', ชื่ออื่น: 'aka',
+    role: 'role', บทบาท: 'role',
+    look: 'look', looks: 'look', appearance: 'look', หน้าตา: 'look',
+    voice: 'voice', speech: 'voice', 'speaks': 'voice', วิธีพูด: 'voice',
+    place: 'place', at: 'place', where: 'place', location: 'place', อยู่ที่: 'place',
+    now: 'now', status: 'now', state: 'now', ตอนนี้: 'now',
+    ties: 'ties', relations: 'ties', relationship: 'ties', ความสัมพันธ์: 'ties',
+    origin: 'origin', ที่มา: 'origin',
+    tier: 'tier', ระดับ: 'tier',
+    gone: 'gone',
+    sync: 'sync',
+};
+const CAST_TEXT = ['role', 'look', 'voice', 'place', 'now', 'ties'];
+const EMPTY_VALUE = /^(?:none|n\/a|-|—|\(none\)|ไม่มี|unknown|ไม่ทราบ|same|unchanged|ไม่เปลี่ยน)\.?$/i;
+const CAST_HEAD = /^\s*(?:cast|characters|ตัวละคร)\s*[:：]\s*(.*)$/i;
+const WHERE_HEAD = /^\s*(?:where|scene|สถานที่)\s*[:：]\s*(.*)$/i;
+const OTHER_HEAD = /^\s*(?:title|ชื่อ|keys?|keywords?|คีย์|facts?|ข้อเท็จจริง|summary|สรุป|where|scene|สถานที่|cast|characters|ตัวละคร)\s*[:：]/i;
+
+/** One "- Name | field: value | …" line. @returns {object|null} */
+export function parseCastLine(line) {
+    const parts = String(line ?? '').replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').split('|').map(x => x.trim()).filter(Boolean);
+    if (!parts.length) return null;
+    const d = {};
+    parts.forEach((p, i) => {
+        const m = /^([^:：]{1,24})[:：]\s*(.*)$/.exec(p);
+        const f = m ? CAST_FIELD[m[1].trim().toLowerCase()] : null;
+        if (!f) { if (i === 0) d.name = p; return; }
+        const v = m[2].trim().slice(0, 240);
+        if (!v || EMPTY_VALUE.test(v)) return;
+        if (f === 'aka') d.aka = [...new Set([...(d.aka ?? []), ...v.split(/[,，、;/]/).map(x => x.trim()).filter(x => x && !EMPTY_VALUE.test(x))])];
+        else if (f === 'origin') { if (/new|invent|สร้าง|ใหม่|original/i.test(v)) d.origin = 'new'; else if (/canon|source|ต้นฉบับ|lore/i.test(v)) d.origin = 'canon'; }
+        else if (f === 'tier') { if (/major|main|important|สำคัญ|หลัก/i.test(v)) d.tier = 'major'; else if (/minor|extra|passer|ประกอบ|รอง/i.test(v)) d.tier = 'minor'; }
+        else if (f === 'gone') { if (/dead|died|killed|ตาย|เสียชีวิต/i.test(v)) d.gone = 'dead'; else if (/left|gone|away|ออก|จาก/i.test(v)) d.gone = 'left'; else if (/^(?:no|back|alive|returned|กลับ)/i.test(v)) d.gone = ''; }
+        else if (f === 'sync') { if (/^(?:yes|true|y|ใช่|1)/i.test(v)) d.sync = true; }
+        else d[f] = v;
+    });
+    d.name = String(d.name ?? '').replace(/^[\s"'“”*_]+|[\s"'“”*_]+$/g, '').trim();
+    if (!d.name || d.name.length > 60 || EMPTY_VALUE.test(d.name)) return null;
+    if (d.was && castKey(d.was) === castKey(d.name)) delete d.was;
+    return d;
+}
+
+/**
+ * Takes the "where:" line and the "cast:" block out of a memory's body. The
+ * block runs from "cast:" over the bullet lines after it, up to the next
+ * heading or a line that is not a bullet, so it may sit before or after summary.
+ * @returns {{rest:string, cast:object[], where:string}}
+ */
+export function takeCast(body) {
+    const lines = String(body ?? '').split('\n');
+    const keep = [];
+    const cast = [];
+    let where = '';
+    let inCast = false;
+    for (const line of lines) {
+        const w = WHERE_HEAD.exec(line);
+        if (w) { inCast = false; const v = w[1].trim(); if (v && !EMPTY_VALUE.test(v)) where = v.slice(0, 120); continue; }
+        const c = CAST_HEAD.exec(line);
+        if (c) {
+            const v = c[1].trim();
+            inCast = !EMPTY_VALUE.test(v); // "cast: none" opens no block
+            if (v && inCast) { const d = parseCastLine(v); if (d) cast.push(d); }
+            continue;
+        }
+        if (inCast) {
+            if (!line.trim()) continue;
+            if (/^\s*(?:[-*•]|\d+[.)])\s+/.test(line) && !OTHER_HEAD.test(line)) { const d = parseCastLine(line); if (d) cast.push(d); continue; }
+            inCast = false;
+        }
+        keep.push(line);
+    }
+    return { rest: keep.join('\n').trim(), cast, where };
+}
+
+/**
+ * The registry: every memory's cast delta, folded in story order.
+ * A field written later replaces the earlier one; aliases add up; `was`
+ * (and a known alias) joins a line to the card it names; `sync` starts the
+ * card over. Names in `exclude` ({{user}}, the bot itself) never get a card.
+ * @param {Array<{id:string, cast?:object[]}>} memories in story order
+ * @param {{exclude?:string[], merges?:Object<string,string>, edits?:Object<string,object>}} [opt]
+ * @returns {{cards:object[], keys:Map<string,string>, ambiguous:Set<string>}}
+ *   keys: every name and alias (castKey) -> card id; ambiguous: aliases two cards share
+ */
+export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {}) {
+    const ban = new Set([...exclude, '{{user}}', '{{char}}', 'user', 'char'].map(castKey).filter(Boolean));
+    const cards = new Map();
+    const keys = new Map();
+    const ambiguous = new Set();
+    const claim = (k, id) => {
+        if (!k || ban.has(k)) return;
+        const had = keys.get(k);
+        if (had === undefined) keys.set(k, id);
+        else if (had !== id) ambiguous.add(k);
+    };
+    (memories ?? []).forEach((mem, idx) => {
+        if (!Array.isArray(mem?.cast)) return;
+        for (const d of mem.cast) {
+            const nk = castKey(d?.name);
+            if (!nk || ban.has(nk)) continue;
+            let id = merges[nk] ?? keys.get(nk);
+            // a name never seen before, joined to a card by `was` or an alias, is the name the story uses now
+            const fresh = id === undefined;
+            if (id === undefined && d.was) id = merges[castKey(d.was)] ?? keys.get(castKey(d.was));
+            // an alias joins a new name to a card only when it is that card's own name (Strider -> Aragorn);
+            // a title two people can share ("Captain") must not merge them
+            if (id === undefined) for (const a of d.aka ?? []) {
+                const ak = castKey(a);
+                const to = merges[ak] ?? keys.get(ak);
+                if (to !== undefined && castKey(cards.get(to)?.name) === ak) { id = to; break; }
+            }
+            let card = id !== undefined ? cards.get(id) : undefined;
+            if (!card) {
+                id = id ?? nk;
+                card = { id, name: d.name, aka: [], first: mem.id, firstIdx: idx, seen: 0, memIds: [] };
+                cards.set(id, card);
+            }
+            const addAka = n => { const k = castKey(n); if (k && k !== castKey(card.name) && !card.aka.some(x => castKey(x) === k)) card.aka.push(String(n).trim()); };
+            // a description that just got a name, or a real name revealed: the new name takes over, the old one stays as an alias
+            if (fresh && castKey(card.name) !== nk) { addAka(card.name); card.name = d.name; card.aka = card.aka.filter(x => castKey(x) !== nk); }
+            if (d.sync) { for (const f of CAST_TEXT) delete card[f]; delete card.gone; }
+            for (const f of CAST_TEXT) if (d[f]) card[f] = d[f];
+            if (d.origin) card.origin = d.origin;
+            if (d.tier) card.tier = d.tier;
+            if (d.gone !== undefined) { if (d.gone) card.gone = d.gone; else delete card.gone; }
+            if (castKey(d.name) !== castKey(card.name)) addAka(d.name);
+            if (d.was) addAka(d.was);
+            for (const a of d.aka ?? []) addAka(a);
+            claim(castKey(card.name), card.id);
+            for (const a of card.aka) claim(castKey(a), card.id);
+            card.last = mem.id;
+            card.lastIdx = idx;
+            if (card.memIds[card.memIds.length - 1] !== mem.id) { card.memIds.push(mem.id); card.seen++; }
+        }
+    });
+    for (const [id, e] of Object.entries(edits ?? {})) {
+        const card = cards.get(id);
+        if (!card || !e) continue;
+        for (const [f, v] of Object.entries(e)) {
+            if (f === 'aka' && Array.isArray(v)) { card.aka = [...v]; for (const a of v) claim(castKey(a), id); }
+            else if (v === null) delete card[f];
+            else card[f] = v;
+        }
+    }
+    const list = [...cards.values()].sort((a, b) => (b.lastIdx - a.lastIdx) || (b.seen - a.seen));
+    return { cards: list, keys, ambiguous };
+}
+
+const castEsc = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Which cards does `text` name? A name or alias counts when it is at least 3
+ * letters; a Latin one only as a whole word. Aliases two cards share are not used.
+ * @returns {Map<string, number>} card id -> where its last mention ends in text (bigger = later)
+ */
+export function matchCast(registry, text) {
+    const out = new Map();
+    const s = String(text ?? '').normalize('NFC').toLowerCase();
+    if (!s || !registry) return out;
+    for (const [k, id] of registry.keys) {
+        if (k.length < 3 || registry.ambiguous.has(k)) continue;
+        let at = -1;
+        if (THAI.test(k)) {
+            const i = s.lastIndexOf(k);
+            if (i >= 0) at = i + k.length;
+        } else {
+            const rx = new RegExp(`(?<![\\p{L}\\p{N}])${castEsc(k)}(?![\\p{L}\\p{N}])`, 'gu');
+            let m;
+            while ((m = rx.exec(s))) at = m.index + k.length;
+        }
+        if (at >= 0 && at > (out.get(id) ?? -1)) out.set(id, at);
+    }
+    return out;
+}
+
+/**
+ * A card as one prompt line. `full` adds who they are, how they look and talk;
+ * the short form keeps how they are now. Labels are English, like the rest of
+ * the prompt; the values are in the story's language.
+ */
+export function castCardText(card, { full = true } = {}) {
+    const name = full && card.aka?.length ? `${card.name} (${card.aka.slice(0, 4).join(', ')})` : card.name;
+    const who = full ? [card.role, card.look, card.voice].filter(Boolean).join('; ') : '';
+    const bits = [];
+    if (card.gone === 'dead') bits.push('DEAD');
+    else if (card.gone === 'left') bits.push('has left the story');
+    if (card.now) bits.push(`now: ${card.now}`);
+    if (card.ties) bits.push(`ties: ${card.ties}`);
+    if (full && card.place && !card.gone) bits.push(`at: ${card.place}`);
+    if (!full && !card.now && !card.ties && card.role) bits.push(card.role);
+    const tag = full && card.origin === 'new' ? ' [invented in this story]' : '';
+    return `• ${name}${who ? ` — ${who}` : ''}${bits.length ? ` · ${bits.join(' · ')}` : ''}${tag}`;
 }
 
 /**
