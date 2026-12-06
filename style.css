@@ -318,3 +318,10 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
     border-color: var(--mhub-p-line);
 }
 html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .memory-hub-settings) :is(.text_pole, textarea, input)::placeholder { color: var(--mhub-p-muted); opacity: 1; }
+
+/* cast registry (2.2) */
+.mh_cast .mh_card_head { flex-wrap: wrap; }
+.mh_cast .mh_cast_name { font-weight: bold; overflow-wrap: anywhere; }
+.mh_cast .mh_cast_row { font-size: 0.9em; margin: 0.15em 0; overflow-wrap: anywhere; }
+.mh_cast .mh_cast_label { font-weight: bold; opacity: 0.8; margin-right: 0.3em; }
+.mh_cast .mh_cast_aka { font-size: 0.85em; opacity: 0.8; overflow-wrap: anywhere; }

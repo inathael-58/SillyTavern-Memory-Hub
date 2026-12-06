@@ -209,7 +209,22 @@ const bullets = (lines, indent = '  • ') => lines.map(l => indent + l).join('\
  * @param {PromptModule[]} mods
  * @param {{group?: boolean}} opt
  */
-export function buildPrompt(mods, { group = false } = {}) {
+/**
+ * Rules for the cast registry's lines in a memory (see lib.js foldCast).
+ * `self` = the bot is one character whose card already says who it is, so
+ * it gets no line; a narrator or world card, or a group, lists everyone.
+ */
+export function castRule({ self = true } = {}) {
+    return `- where: the place where NEW MESSAGES end.
+- cast: one line per character who appears or changes in NEW MESSAGES, except {{user}}${self ? ' and {{char}}' : ''}. Format: Name | field: value | field: value
+  Fields: aka (other names or titles), role (who they are), look (appearance), voice (how they talk), place (where they are now), now (current state, mood, what they are doing), ties (how they stand with {{user}} and others), origin (canon = from the source work or setting, new = invented in this story), tier (major = matters to the plot or will likely return, minor = passer-by), gone (dead or left).
+  Use the exact name from KNOWN CHARACTERS when the character is there, and write only fields that are new or changed since then. Leave out a character with nothing new.
+  A character the story invented: give role, look and voice the first time.
+  A character marked [lorebook]: never describe who they are; write only what this story changed.
+  Someone known only by a description who now gets a name: write the name and put the description in was (e.g. Halden | was: the old man at the gate).`;
+}
+
+export function buildPrompt(mods, { group = false, cast = null } = {}) {
     const keep = [...BASE_KEEP, ...mods.flatMap(m => m.keep ?? [])];
     const skip = ['flavour text', 'repeated description', ...mods.flatMap(m => m.skip ?? [])];
     if (!mods.some(m => m.id === 'stats')) skip.push('status panels');
@@ -230,14 +245,18 @@ ${bullets(keep)}
 - Be concrete. No commentary, no guessing.
 - summary: at most {{memory_bullets}} bullets, one short sentence each (about {{memory_words}} words in total). One bullet per story beat; merge small beats. Keep a detail only if it would still matter 50 messages later; leave out teasing and banter unless it changed something.
 - keys: 3-8 names of concrete things someone would say when this memory becomes relevant again (${[...new Set(keyKinds.join(', ').split(/,\s*/))].join(', ')}). Not adjectives, jokes or body parts. Never use {{user}} or {{char}} alone as a key.
-{{overview_rule}}
+${cast ? `${castRule(cast)}
+` : ''}{{overview_rule}}
 Answer in exactly this format and nothing else:
 <memory>
 title: <short title>
 keys: <comma separated>
 facts: <who-is-who and agreements first revealed in NEW MESSAGES: family ties, occupations, origins, titles, codes or signals agreed on — or "none">
 summary:
-- ...
+- ...${cast ? `
+where: <place>
+cast:
+- Name | field: value | …` : ''}
 </memory>{{overview_format}}`;
 }
 

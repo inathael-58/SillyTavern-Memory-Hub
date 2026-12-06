@@ -1,7 +1,8 @@
 // Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, arcBounds, clampCut, estimateArcs, isComplete, normalizeArcs, parseArc, planArcStep, rankMemories, tokenize } from '../lib.js';
+import { ageTag, agoText, arcBounds, castCardText, castKey, clampCut, estimateArcs, foldCast, isComplete, matchCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { buildPrompt } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
 
@@ -283,4 +284,123 @@ test('savedBlocks: 10,000 messages are quick to split', () => {
     const blocks = savedBlocks(chat, 9979, [[500, 519]]);
     assert.equal(blocks.length, 200);
     assert.ok(performance.now() - t < 1000);
+});
+
+// ---------------------------------------------------------------- cast registry (2.2)
+
+const CAST_ANSWER = `<memory>
+title: คืนที่บรี
+keys: บรี, ม้าโพนี่
+facts: none
+summary:
+- ฮอบบิทพักที่โรงเตี๊ยม
+- สไตรเดอร์ช่วยพาหนี
+where: บรี
+cast:
+- ฮัลเดน | was: ชายแก่ที่ประตูเมือง | role: เจ้าของโรงเตี๊ยม | look: ผมแดง ท้วม | voice: พูดเร็ว | origin: new | tier: major
+- อารากอร์น | aka: สไตรเดอร์, ผู้ย่ำเดินดิน | now: นำทางปาร์ตี้
+</memory>`;
+
+test('parseSummary takes where and cast out of the memory text', () => {
+    const p = parseSummary(CAST_ANSWER);
+    assert.equal(p.text, '- ฮอบบิทพักที่โรงเตี๊ยม\n- สไตรเดอร์ช่วยพาหนี');
+    assert.equal(p.where, 'บรี');
+    assert.equal(p.cast.length, 2);
+    assert.deepEqual(p.cast[0], { name: 'ฮัลเดน', was: 'ชายแก่ที่ประตูเมือง', role: 'เจ้าของโรงเตี๊ยม', look: 'ผมแดง ท้วม', voice: 'พูดเร็ว', origin: 'new', tier: 'major' });
+    assert.deepEqual(p.cast[1].aka, ['สไตรเดอร์', 'ผู้ย่ำเดินดิน']);
+});
+
+test('parseSummary: an answer without cast is unchanged', () => {
+    const p = parseSummary('<memory>\ntitle: t\nkeys: a, b\nsummary:\n- one\n- two\n</memory>');
+    assert.equal(p.text, '- one\n- two');
+    assert.deepEqual(p.cast, []);
+    assert.equal(p.where, '');
+});
+
+test('takeCast: cast before summary, "none", broken lines', () => {
+    const r = takeCast('cast:\n- Gimli | now: angry\n- \n- | role: x\nsummary:\n- beat');
+    assert.deepEqual(r.cast, [{ name: 'Gimli', now: 'angry' }]);
+    assert.equal(r.rest, 'summary:\n- beat');
+    assert.deepEqual(takeCast('cast: none\n- beat').cast, []);
+    assert.equal(takeCast('cast: none\n- beat').rest, '- beat');
+});
+
+test('parseCastLine: field names, empty values, gone and sync', () => {
+    assert.deepEqual(parseCastLine('- **Boromir** | status: wounded | ties: - | gone: dead'), { name: 'Boromir', now: 'wounded', gone: 'dead' });
+    assert.deepEqual(parseCastLine('- Name: Eowyn | tier: minor | sync: yes'), { name: 'Eowyn', tier: 'minor', sync: true });
+    assert.equal(parseCastLine('- none'), null);
+    assert.equal(parseCastLine('- x | was: X').was, undefined);
+});
+
+test('foldCast: later fields win, aliases add up, a revealed name takes over', () => {
+    const mems = [
+        { id: 'a', cast: [{ name: 'ชายแก่ที่ประตูเมือง', role: 'คนเฝ้าประตู' }, { name: 'สไตรเดอร์', now: 'เฝ้าดูฮอบบิท' }] },
+        { id: 'b' }, // summarized before the registry: no notes
+        { id: 'c', cast: parseSummary(CAST_ANSWER).cast },
+    ];
+    const r = foldCast(mems);
+    assert.equal(r.cards.length, 2);
+    const halden = r.cards.find(c => c.id === 'ชายแก่ที่ประตูเมือง');
+    assert.equal(halden.name, 'ฮัลเดน');
+    assert.deepEqual(halden.aka, ['ชายแก่ที่ประตูเมือง']);
+    assert.equal(halden.role, 'เจ้าของโรงเตี๊ยม');
+    assert.equal(halden.seen, 2);
+    const ara = r.cards.find(c => c.id === 'สไตรเดอร์');
+    assert.equal(ara.name, 'อารากอร์น');
+    assert.deepEqual(ara.aka, ['สไตรเดอร์', 'ผู้ย่ำเดินดิน']);
+    assert.equal(ara.now, 'นำทางปาร์ตี้');
+    assert.equal(r.keys.get('ผู้ย่ำเดินดิน'), 'สไตรเดอร์');
+});
+
+test('foldCast: removing a memory folds back to the earlier state', () => {
+    const a = { id: 'a', cast: [{ name: 'Sam', now: 'cooking' }] };
+    const b = { id: 'b', cast: [{ name: 'Sam', now: 'carrying Frodo', gone: 'left' }] };
+    assert.equal(foldCast([a, b]).cards[0].now, 'carrying Frodo');
+    const back = foldCast([a]).cards[0];
+    assert.equal(back.now, 'cooking');
+    assert.equal(back.gone, undefined);
+});
+
+test('foldCast: excluded names, sync, shared aliases, hand edits', () => {
+    const mems = [
+        { id: 'a', cast: [{ name: 'Frodo', now: 'x' }, { name: '{{user}}' }, { name: 'Faramir', aka: ['Captain'], role: 'captain of Gondor', look: 'tall' }, { name: 'Eomer', aka: ['Captain'] }] },
+        { id: 'b', cast: [{ name: 'Faramir', sync: true, now: 'steward' }] },
+    ];
+    const r = foldCast(mems, { exclude: ['Frodo'], edits: { faramir: { ties: 'trusts us' } } });
+    assert.deepEqual(r.cards.map(c => c.name).sort(), ['Eomer', 'Faramir']);
+    const f = r.cards.find(c => c.name === 'Faramir');
+    assert.equal(f.look, undefined); // sync started the card over
+    assert.equal(f.now, 'steward');
+    assert.equal(f.ties, 'trusts us');
+    assert.ok(r.ambiguous.has('captain'));
+});
+
+test('matchCast: Latin names as whole words, Thai by text, short and shared names ignored', () => {
+    const reg = foldCast([{ id: 'a', cast: [
+        { name: 'Sam', aka: ['Samwise'] }, { name: 'Pip', aka: ['Al'] }, { name: 'อารากอร์น', aka: ['สไตรเดอร์'] },
+        { name: 'Faramir', aka: ['Captain'] }, { name: 'Eomer', aka: ['Captain'] },
+    ] }]);
+    const hit = matchCast(reg, 'Samantha met the Captain. Then สไตรเดอร์ spoke to Samwise, and Al waved.');
+    assert.deepEqual([...hit.keys()].sort(), ['sam', 'อารากอร์น']);
+    assert.ok(hit.get('sam') > hit.get('อารากอร์น')); // Samwise is mentioned after สไตรเดอร์
+    assert.equal(matchCast(reg, '').size, 0);
+});
+
+test('castCardText: full and short forms', () => {
+    const c = { name: 'ฮัลเดน', aka: ['ชายแก่ที่ประตูเมือง'], role: 'เจ้าของโรงเตี๊ยม', look: 'ผมแดง', now: 'ซ่อนแหวน', place: 'บรี', origin: 'new' };
+    assert.equal(castCardText(c), '• ฮัลเดน (ชายแก่ที่ประตูเมือง) — เจ้าของโรงเตี๊ยม; ผมแดง · now: ซ่อนแหวน · at: บรี [invented in this story]');
+    assert.equal(castCardText(c, { full: false }), '• ฮัลเดน · now: ซ่อนแหวน');
+    assert.equal(castCardText({ name: 'Boromir', aka: [], gone: 'dead', role: 'son of Denethor' }, { full: false }), '• Boromir · DEAD · son of Denethor');
+});
+
+test('castKey trims quotes, spaces and case', () => {
+    assert.equal(castKey('  "Old  Tom". '), 'old tom');
+});
+
+test('buildPrompt asks for cast lines only when the registry is on', () => {
+    assert.ok(!buildPrompt([]).includes('cast:'));
+    const on = buildPrompt([], { cast: { self: true } });
+    assert.ok(on.includes('except {{user}} and {{char}}'));
+    assert.ok(on.includes('where: <place>\ncast:\n- Name | field: value'));
+    assert.ok(buildPrompt([], { cast: { self: false } }).includes('except {{user}}. Format'));
 });
