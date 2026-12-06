@@ -1,8 +1,8 @@
 // Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, arcBounds, castCardText, castKey, clampCut, estimateArcs, foldCast, isComplete, matchCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
-import { buildPrompt } from '../modules.js';
+import { ageTag, agoText, applyLore, arcBounds, castCardText, castHasText, castKey, castStatus, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
 
@@ -403,4 +403,107 @@ test('buildPrompt asks for cast lines only when the registry is on', () => {
     assert.ok(on.includes('except {{user}} and {{char}}'));
     assert.ok(on.includes('where: <place>\ncast:\n- Name | field: value'));
     assert.ok(buildPrompt([], { cast: { self: false } }).includes('except {{user}}. Format'));
+});
+
+// ---------------------------------------------------------------- cast registry and lorebooks (2.3)
+
+const BOOK = {
+    name: 'Middle-earth',
+    entries: [
+        { uid: 1, key: ['Boromir', 'โบโรเมียร์'], comment: 'Boromir', content: 'Son of Denethor, captain of Gondor.' },
+        { uid: 2, key: ['Rivendell', '/riven\\w+/i'], comment: 'A long title that describes the hidden valley of the elves in detail', content: 'Elrond\'s house.' },
+        { uid: 3, key: ['Gimli'], content: 'A dwarf.', disable: true },
+        { uid: 4, key: ['Al'], content: 'too short a key' },
+    ],
+};
+
+test('hashText is stable and changes with the text', () => {
+    assert.equal(hashText('abc'), hashText('abc'));
+    assert.notEqual(hashText('abc'), hashText('abd'));
+});
+
+test('loreIndex: keys and short titles, no regex, disabled or short keys', () => {
+    const idx = loreIndex([BOOK]);
+    assert.equal(idx.keys.get('boromir'), 'Middle-earth#1');
+    assert.equal(idx.keys.get('โบโรเมียร์'), 'Middle-earth#1');
+    assert.equal(idx.keys.get('rivendell'), 'Middle-earth#2');
+    assert.ok(![...idx.keys.keys()].some(k => k.includes('riven\\')));
+    assert.ok(!idx.keys.has('gimli'));
+    assert.ok(!idx.keys.has('al'));
+    assert.equal(idx.entries.get('Middle-earth#1').hash, hashText(BOOK.entries[0].content));
+    assert.deepEqual([...matchCast(idx, 'they reached Rivendell').keys()], ['Middle-earth#2']);
+});
+
+test('applyLore: ok, stale after an edit, moved for an invented character, lost when the entry goes', () => {
+    const idx = loreIndex([BOOK]);
+    const h = hashText(BOOK.entries[0].content);
+    const reg = foldCast([{ id: 'a', cast: [
+        { name: 'Boromir', now: 'wounded', lh: h },
+        { name: 'Halden', role: 'innkeeper', origin: 'new' },
+        { name: 'Faramir', now: 'away' },
+    ] }]);
+    const edited = loreIndex([{ ...BOOK, entries: [{ ...BOOK.entries[0], content: 'Rewritten.' }] }]);
+    const card = n => reg.cards.find(c => c.name === n);
+    applyLore(reg, idx);
+    assert.equal(card('Boromir').loreState, 'ok');
+    assert.equal(card('Boromir').lore.book, 'Middle-earth');
+    assert.equal(card('Faramir').lore, undefined);
+    applyLore(reg, edited);
+    assert.equal(card('Boromir').loreState, 'stale');
+    applyLore(reg, loreIndex([{ name: 'npc', entries: [{ uid: 9, key: ['Halden'], content: 'Innkeeper of the Pony.' }] }]));
+    assert.equal(card('Halden').loreState, 'moved');
+    assert.equal(card('Boromir').loreState, 'lost');
+    assert.equal(card('Boromir').lore, undefined);
+});
+
+test('castCardText: a lorebook character sends only what the story changed', () => {
+    const c = { name: 'Boromir', aka: [], role: 'captain', look: 'tall', now: 'wounded', lore: { id: 'x' }, loreState: 'ok' };
+    assert.equal(castCardText(c), '• Boromir · now: wounded [lorebook]');
+    assert.equal(castCardText({ ...c, loreState: 'stale' }, { full: false }), '• Boromir · now: wounded [lorebook updated after this note: where they differ, the lorebook wins]');
+    assert.equal(castHasText({ name: 'B', role: 'captain', lore: { id: 'x' } }), false);
+    assert.equal(castHasText({ name: 'B', role: 'captain' }), true);
+});
+
+test('foldCast: "start over from the lorebook" drops the notes up to the reset', () => {
+    const mems = [
+        { id: 'a', cast: [{ name: 'Boromir', now: 'wounded', ties: 'distrusts us', lh: 'old' }] },
+        { id: 'b', cast: [{ name: 'Boromir', place: 'Rivendell', lh: 'old' }] },
+    ];
+    const reset = foldCast(mems, { edits: { boromir: { resetAt: 'b', lh: 'new' } } }).cards[0];
+    assert.equal(reset.now, undefined);
+    assert.equal(reset.place, undefined);
+    assert.equal(reset.lh, 'new');
+    assert.equal(reset.resetAt, undefined);
+    const later = foldCast([...mems, { id: 'c', cast: [{ name: 'Boromir', now: 'healed', lh: 'newer' }] }], { edits: { boromir: { resetAt: 'b', lh: 'new' } } }).cards[0];
+    assert.equal(later.now, 'healed');
+    assert.equal(later.lh, 'newer');
+});
+
+test('castStatus: major by tier or by being seen often, minor archived after a while', () => {
+    assert.deepEqual(castStatus({ tier: 'major', lastIdx: 0 }, 50), { major: true, archived: false });
+    assert.deepEqual(castStatus({ seen: 3, lastIdx: 0 }, 50), { major: true, archived: false });
+    assert.deepEqual(castStatus({ seen: 1, lastIdx: 0 }, 9), { major: false, archived: false });
+    assert.deepEqual(castStatus({ seen: 1, lastIdx: 0 }, 10), { major: false, archived: true });
+    assert.deepEqual(castStatus({ seen: 1, lastIdx: 0 }, 99, 0), { major: false, archived: false });
+});
+
+test('placeMatch and sceneCast: important characters at the place the story is at', () => {
+    assert.ok(placeMatch('บรี', 'โรงเตี๊ยมม้าโพนี่ บรี'));
+    assert.ok(placeMatch('Bree', 'bree'));
+    assert.ok(!placeMatch('Ro', 'Rohan'));
+    const reg = foldCast([
+        { id: 'a', cast: [{ name: 'Halden', place: 'บรี', tier: 'major' }, { name: 'Bill', place: 'บรี', tier: 'minor' }, { name: 'Ghost', place: 'บรี', tier: 'major', gone: 'dead' }] },
+        { id: 'b', cast: [{ name: 'Eowyn', place: 'Edoras', tier: 'major' }] },
+    ]);
+    assert.deepEqual([...sceneCast(reg, { where: 'โรงเตี๊ยมม้าโพนี่ บรี', nowIdx: 1 }).keys()], ['halden']);
+    assert.deepEqual([...sceneCast(reg, { where: 'Moria', text: 'we ride to Edoras', nowIdx: 1 }).keys()], ['eowyn']);
+    assert.equal(sceneCast(reg, { where: 'Moria', nowIdx: 1 }).size, 0);
+});
+
+test('with the registry on, the story-so-far keeps only the main characters', () => {
+    const ens = BUILTIN_MODULES.filter(m => m.id === 'ensemble');
+    assert.ok(buildOverviewRule(ens, { cast: true }).includes('main characters only, at most 8'));
+    assert.ok(!buildOverviewRule(ens).includes('at most 8'));
+    assert.ok(buildOverviewRule([BUILTIN_MODULES[0]], { cast: true }).includes('the character registry keeps the rest'));
+    assert.ok(buildPrompt([], { cast: { self: true } }).includes('[lorebook updated]: write their line again with sync: yes'));
 });

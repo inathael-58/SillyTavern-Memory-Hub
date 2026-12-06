@@ -220,7 +220,8 @@ export function castRule({ self = true } = {}) {
   Fields: aka (other names or titles), role (who they are), look (appearance), voice (how they talk), place (where they are now), now (current state, mood, what they are doing), ties (how they stand with {{user}} and others), origin (canon = from the source work or setting, new = invented in this story), tier (major = matters to the plot or will likely return, minor = passer-by), gone (dead or left).
   Use the exact name from KNOWN CHARACTERS when the character is there, and write only fields that are new or changed since then. Leave out a character with nothing new.
   A character the story invented: give role, look and voice the first time.
-  A character marked [lorebook]: never describe who they are; write only what this story changed.
+  A character marked [lorebook], or named in LOREBOOK NAMES: never describe who they are; write only what this story changed.
+  A character marked [lorebook updated]: write their line again with sync: yes, keeping only what this story changed that the new lorebook text does not already say.
   Someone known only by a description who now gets a name: write the name and put the description in was (e.g. Halden | was: the old man at the gate).`;
 }
 
@@ -260,13 +261,16 @@ cast:
 </memory>{{overview_format}}`;
 }
 
+const CAST_OVERVIEW = 'Characters: the main characters only, at most 8, one line each (role, current state and mood, how they feel about {{user}} and the others); a separate character registry keeps everyone else';
+
 /**
  * The story-so-far instruction: free prose, or fixed headings when modules ask for them.
  * `anchor` = written again from the arcs instead of updated from the last version
  * (keeps the story-so-far from drifting over hundreds of rewrites).
  */
-export function buildOverviewRule(mods, { anchor = false } = {}) {
-    const heads = mods.map(m => m.overview).filter(Boolean);
+export function buildOverviewRule(mods, { anchor = false, cast = false } = {}) {
+    // with the cast registry, the story-so-far keeps only the main characters; the registry has the rest
+    const heads = mods.map(m => (cast && m.id === 'ensemble' ? CAST_OVERVIEW : m.overview)).filter(Boolean);
     const source = anchor
         ? 'write the story so far again from the arcs (EARLIER ARCS, and the arc you just wrote if any) and every memory given (MEMORIES and LATER MEMORIES, also those after the cut). Use PREVIOUS OVERVIEW only for details these lack (who is who, disguises, secrets still hidden, the current moment)'
         : 'rewrite PREVIOUS OVERVIEW';
@@ -275,7 +279,7 @@ export function buildOverviewRule(mods, { anchor = false } = {}) {
             ? `- overview: ${source}. It is the story so far in at most {{overview_words}} words: who is who, where things stand, what happened that still matters, where they are now, open threads. Never drop who is who (identities, disguises, who is in which body) or a secret that is still hidden.`
             : '- overview: rewrite PREVIOUS OVERVIEW so it also covers the new memory. It is the story so far in at most {{overview_words}} words: who is who, where things stand, what happened that still matters, where they are now, open threads. Drop details that no longer matter, but never drop who is who (identities, disguises, who is in which body) or a secret that is still hidden.';
     }
-    const who = mods.some(m => m.id === 'ensemble') ? [] : ['Who is who: one line per important character (role, origin, occupation, family ties, current body or disguise)'];
+    const who = mods.some(m => m.id === 'ensemble') ? [] : [`Who is who: one line per important character (role, origin, occupation, family ties, current body or disguise)${cast ? '; at most 8, the character registry keeps the rest' : ''}`];
     const all = [...who, ...heads, 'Now: where everyone is and what is happening at this moment', 'Open threads: promises, plans and unresolved matters'];
     const lead = anchor ? `${source}. Write it as the CURRENT STATE of the story,` : 'rewrite PREVIOUS OVERVIEW as the CURRENT STATE of the story,';
     return `- overview: ${lead} at most {{overview_words}} words in total, under these headings (skip a heading if there is nothing for it):
