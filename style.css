@@ -347,3 +347,8 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
 :is(#mh_topbar_panel, .mh_hubpop) .mh_tp_castinfo { margin: 0 0 0.3em 0.9em; }
 :is(#mh_topbar_panel, .mh_hubpop) .mh_tp_castrow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em 0.6em; margin: 0.2em 0; }
 :is(#mh_topbar_panel, .mh_hubpop) .mh_tp_smallbtn { width: auto; margin: 0; padding: 0.3em 0.8em; white-space: nowrap; display: inline-flex; align-items: center; gap: 0.4em; }
+/* Memory Hub's own spinner: Font Awesome's fa-spin stops under Reduce Motion
+   (iOS setting or ST's Reduced Motion), leaving a frozen spinner that looks broken.
+   An 8-step tick like the system activity indicator, which iOS keeps under Reduce Motion too. */
+body .fa-spinner.mh_spin { display: inline-block; animation: mh_spin 1s steps(8) infinite !important; }
+@keyframes mh_spin { to { transform: rotate(360deg); } }
