@@ -1,7 +1,7 @@
 // Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, arcBounds, castCardText, castHasText, castKey, castStatus, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { ageTag, agoText, applyLore, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
 import { buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
@@ -506,4 +506,84 @@ test('with the registry on, the story-so-far keeps only the main characters', ()
     assert.ok(!buildOverviewRule(ens).includes('at most 8'));
     assert.ok(buildOverviewRule([BUILTIN_MODULES[0]], { cast: true }).includes('the character registry keeps the rest'));
     assert.ok(buildPrompt([], { cast: { self: true } }).includes('[lorebook updated]: write their line again with sync: yes'));
+});
+
+test('editDistance counts letters changed, added or removed', () => {
+    assert.equal(editDistance('boromir', 'boromir'), 0);
+    assert.equal(editDistance('boromir', 'boromyr'), 1);
+    assert.equal(editDistance('eomer', 'eomerr'), 1);
+    assert.equal(editDistance('กาลาเดรียล', 'กาลาเดรีล'), 1);
+});
+
+test('hand edits hold until a later memory notes the same field; name, aliases, pin hold always', () => {
+    const mems = [
+        { id: 'a', cast: [{ name: 'Mira', role: 'innkeeper', place: 'Bree', now: 'pouring ale' }] },
+        { id: 'b', cast: [{ name: 'Mira', look: 'red scarf' }] },
+    ];
+    const edits = { mira: { at: 'b', now: 'hiding the ring', role: 'spy', pinned: true, name: 'Mira Underhill', aka: ['The Widow'] } };
+    let c = foldCast(mems, { edits }).cards[0];
+    assert.equal(c.now, 'hiding the ring');
+    assert.equal(c.role, 'spy');
+    assert.equal(c.name, 'Mira Underhill');
+    assert.deepEqual(c.aka, ['The Widow']);
+    assert.equal(c.pinned, true);
+    // the story moves on: a later note of `now` wins, `role` (not noted again) keeps the edit
+    c = foldCast([...mems, { id: 'c', cast: [{ name: 'Mira', now: 'fled to Rivendell' }] }], { edits }).cards[0];
+    assert.equal(c.now, 'fled to Rivendell');
+    assert.equal(c.role, 'spy');
+    // an emptied field is removed; an alias taken off no longer finds the card
+    const r = foldCast([{ id: 'a', cast: [{ name: 'Mira', aka: ['Red'], look: 'tall' }] }], { edits: { mira: { at: 'a', look: null, aka: [] } } });
+    assert.equal(r.cards[0].look, undefined);
+    assert.equal(r.keys.get('red'), undefined);
+    assert.equal(r.keys.get('mira'), 'mira');
+});
+
+test('merges: notes under the other name go to the target, even when the target starts later', () => {
+    const mems = [
+        { id: 'a', cast: [{ name: 'The hooded man', place: 'Bree', look: 'dark cloak' }] },
+        { id: 'b', cast: [{ name: 'Ranger', role: 'ranger', place: 'Bree' }] },
+    ];
+    const merges = { 'the hooded man': 'ranger' };
+    const r = foldCast(mems, { merges, edits: { ranger: { name: 'Ranger', mergedFrom: [{ name: 'The hooded man', keys: ['the hooded man'] }] } } });
+    assert.equal(r.cards.length, 1);
+    const c = r.cards[0];
+    assert.equal(c.id, 'ranger');
+    assert.equal(c.name, 'Ranger');
+    assert.equal(c.look, 'dark cloak');
+    assert.ok(c.aka.includes('The hooded man'));
+    assert.equal(c.mergedFrom[0].name, 'The hooded man');
+    assert.equal(r.keys.get('the hooded man'), 'ranger');
+    // undone: two cards again
+    assert.equal(foldCast(mems).cards.length, 2);
+});
+
+test('castLoreEntry: keys find the character by place and role; content has no playthrough state', () => {
+    const e = castLoreEntry({ name: 'Mira', aka: ['The Widow'], role: 'innkeeper', place: 'The Pony, Bree', look: 'red scarf', voice: 'dry', now: 'hiding', ties: 'owes Sam' });
+    assert.deepEqual(e.keys, ['Mira', 'The Widow', 'The Pony, Bree', 'innkeeper']);
+    assert.match(e.content, /Role: innkeeper/);
+    assert.match(e.content, /Look: red scarf/);
+    assert.doesNotMatch(e.content, /hiding|owes/);
+    const long = castLoreEntry({ name: 'X', role: 'a very long role description that goes on and on' });
+    assert.deepEqual(long.keys, ['X']);
+});
+
+test('castSuggestions: near-same names at one place; a new character in a lorebook role; "different" is remembered', () => {
+    const reg = { cards: [
+        { id: 'boromir', name: 'Boromir', aka: [], place: 'Minas Tirith' },
+        { id: 'boromyr', name: 'Boromyr', aka: [], place: 'Minas Tirith' },
+        { id: 'eomer', name: 'Eomer', aka: [], place: 'Edoras' },
+        { id: 'ned', name: 'Ned', aka: [], origin: 'new', role: 'innkeeper', place: 'Bree' },
+    ] };
+    const lore = loreIndex([{ name: 'ME', entries: [{ uid: 7, key: ['Barliman'], comment: 'Barliman Butterbur', content: 'Role: innkeeper\nPlace: Bree' }] }]);
+    const s = castSuggestions(reg, { lore });
+    assert.equal(s.length, 2);
+    assert.equal(s[0].kind, 'similar');
+    assert.deepEqual([s[0].a.id, s[0].b.id], ['boromir', 'boromyr']);
+    assert.equal(s[1].kind, 'lore');
+    assert.equal(s[1].card.id, 'ned');
+    assert.equal(s[1].entry.title, 'Barliman Butterbur');
+    const none = castSuggestions(reg, { lore, notSame: ['boromir|boromyr', ['ned', 'lore:ME#7'].sort().join('|')] });
+    assert.equal(none.length, 0);
+    // a different place: not the same person
+    assert.equal(castSuggestions({ cards: [reg.cards[0], { ...reg.cards[1], place: 'Osgiliath' }] }).length, 0);
 });

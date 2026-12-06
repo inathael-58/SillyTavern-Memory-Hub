@@ -262,20 +262,21 @@ export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {
                 const to = merges[ak] ?? keys.get(ak);
                 if (to !== undefined && castKey(cards.get(to)?.name) === ak) { id = to; break; }
             }
-            let card = id !== undefined ? cards.get(id) : undefined;
+            id = id ?? nk;
+            // a merge may point at a card whose own first note comes later: it starts here
+            let card = cards.get(id);
             if (!card) {
-                id = id ?? nk;
-                card = { id, name: d.name, aka: [], first: mem.id, firstIdx: idx, seen: 0, memIds: [] };
+                card = { id, name: d.name, aka: [], first: mem.id, firstIdx: idx, seen: 0, memIds: [], set: {} };
                 cards.set(id, card);
             }
             const addAka = n => { const k = castKey(n); if (k && k !== castKey(card.name) && !card.aka.some(x => castKey(x) === k)) card.aka.push(String(n).trim()); };
             // a description that just got a name, or a real name revealed: the new name takes over, the old one stays as an alias
-            if (fresh && castKey(card.name) !== nk) { addAka(card.name); card.name = d.name; card.aka = card.aka.filter(x => castKey(x) !== nk); }
+            if (fresh && castKey(card.name) !== nk) { const was = card.name; card.name = d.name; card.aka = card.aka.filter(x => castKey(x) !== nk); addAka(was); }
             const skip = (resetAt.get(card.id) ?? -1) >= idx;
-            if (d.sync && !skip) { for (const f of CAST_TEXT) delete card[f]; delete card.gone; }
+            if (d.sync && !skip) { for (const f of CAST_TEXT) { delete card[f]; card.set[f] = idx; } delete card.gone; }
             if (!skip) {
-                for (const f of CAST_TEXT) if (d[f]) card[f] = d[f];
-                if (d.gone !== undefined) { if (d.gone) card.gone = d.gone; else delete card.gone; }
+                for (const f of CAST_TEXT) if (d[f]) { card[f] = d[f]; card.set[f] = idx; }
+                if (d.gone !== undefined) { if (d.gone) card.gone = d.gone; else delete card.gone; card.set.gone = idx; }
                 if (d.lh) card.lh = d.lh; // the lorebook text this note was written against
             }
             if (d.origin) card.origin = d.origin;
@@ -290,15 +291,27 @@ export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {
             if (card.memIds[card.memIds.length - 1] !== mem.id) { card.memIds.push(mem.id); card.seen++; }
         }
     });
+    // hand edits: a story field edited by hand holds until a later memory notes that field again
+    // (the story moved on); name, aliases, pin and hide always hold
     for (const [id, e] of Object.entries(edits ?? {})) {
         const card = cards.get(id);
         if (!card || !e) continue;
+        const at = e.at && memIdx.has(e.at) ? memIdx.get(e.at) : Infinity;
         for (const [f, v] of Object.entries(e)) {
-            if (f === 'resetAt') continue;
+            if (f === 'resetAt' || f === 'at') continue;
+            if (f === 'mergedFrom') { if (Array.isArray(v) && v.length) card.mergedFrom = v; continue; }
             // the lorebook text a reset started from, until a newer note carries its own
             if (f === 'lh') { if (!card.lh) card.lh = v; continue; }
-            if (f === 'aka' && Array.isArray(v)) { card.aka = [...v]; for (const a of v) claim(castKey(a), id); }
-            else if (v === null) delete card[f];
+            if ((CAST_TEXT.includes(f) || f === 'gone') && (card.set[f] ?? -1) > at) continue;
+            if (f === 'aka' && Array.isArray(v)) {
+                card.aka = v.map(x => String(x).trim()).filter(x => x && castKey(x) !== castKey(card.name));
+                // an alias taken off the card no longer finds it
+                const own = new Set([castKey(card.name), ...card.aka.map(castKey)]);
+                for (const [k, to] of keys) if (to === id && !own.has(k) && !merges[k]) keys.delete(k);
+                for (const a of card.aka) claim(castKey(a), id);
+            } else if (f === 'name') {
+                if (String(v ?? '').trim()) { card.name = String(v).trim(); claim(castKey(card.name), id); }
+            } else if (v === null || v === '') delete card[f];
             else card[f] = v;
         }
     }
@@ -382,8 +395,8 @@ export function loreIndex(books) {
             if (!x || x.disable || !String(x.content ?? '').trim()) continue;
             const id = `${b.name}#${x.uid}`;
             const title = String(x.comment ?? '').trim();
-            entries.set(id, { id, book: b.name, uid: x.uid, title, hash: hashText(x.content), content: String(x.content) });
             const names = [...(Array.isArray(x.key) ? x.key : []), ...(title && title.length <= 40 ? [title] : [])];
+            entries.set(id, { id, book: b.name, uid: x.uid, title, hash: hashText(x.content), content: String(x.content), names: names.map(n => String(n ?? '').trim()).filter(n => n && !/^\/.+\/[a-z]*$/i.test(n)) });
             for (const n of names) {
                 const raw = String(n ?? '').trim();
                 if (!raw || /^\/.+\/[a-z]*$/i.test(raw)) continue;
@@ -460,6 +473,86 @@ export function sceneCast(registry, { where = '', text = '', nowIdx = 0, archive
         if (where && placeMatch(c.place, where)) { out.set(c.id, c.place); continue; }
         const k = castKey(c.place);
         if (k.length >= 3 && low.includes(k)) out.set(c.id, c.place);
+    }
+    return out;
+}
+
+/** Edit distance between two short strings (for names that differ by a letter or two). */
+export function editDistance(a, b) {
+    const x = [...String(a ?? '')], y = [...String(b ?? '')];
+    let prev = Array.from({ length: y.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= x.length; i++) {
+        const cur = [i];
+        for (let j = 1; j <= y.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1));
+        prev = cur;
+    }
+    return prev[y.length];
+}
+
+const LORE_FIELD = { role: /^\s*(?:role|บทบาท)\s*[:：]\s*(.+)$/im, place: /^\s*(?:place|อยู่ที่|สถานที่)\s*[:：]\s*(.+)$/im };
+
+/**
+ * A lorebook entry for a character, made to be reused in another playthrough:
+ * keys are the name, aliases, place and role (the short ones), so the entry
+ * comes up when the story reaches that place before anyone says the name;
+ * the content is only what does not depend on the playthrough.
+ */
+export function castLoreEntry(card) {
+    const short = x => x && [...String(x)].length <= 30;
+    const keys = [...new Set([card.name, ...(card.aka ?? []).filter(short), ...(short(card.place) ? [card.place] : []), ...(short(card.role) ? [card.role] : [])]
+        .map(x => String(x).trim()).filter(Boolean))];
+    const lines = [`${card.name}${card.aka?.length ? ` (${card.aka.join(', ')})` : ''}`];
+    if (card.role) lines.push(`Role: ${card.role}`);
+    if (card.place) lines.push(`Place: ${card.place}`);
+    if (card.look) lines.push(`Look: ${card.look}`);
+    if (card.voice) lines.push(`Voice: ${card.voice}`);
+    return { comment: card.name, keys, content: lines.join('\n') };
+}
+
+/**
+ * "Maybe the same character": pairs of cards whose names differ by a letter or
+ * two (names of 4+ letters) and that share a place or a role; and characters
+ * the story invented that take a role the lorebook already gives someone at
+ * the same place. Pairs in `notSame` were answered "different" and are left out.
+ * @returns {Array<{kind:'similar', a:object, b:object}|{kind:'lore', card:object, entry:object}>}
+ */
+export function castSuggestions(registry, { lore = null, notSame = [], max = 20 } = {}) {
+    const out = [];
+    const no = new Set(notSame);
+    const pair = (x, y) => [x, y].sort().join('|');
+    const cards = (registry?.cards ?? []).filter(c => !c.hidden);
+    for (let i = 0; i < cards.length && out.length < max; i++) {
+        const a = cards[i];
+        const ka = castKey(a.name);
+        if ([...ka].length < 4) continue;
+        for (let j = i + 1; j < cards.length && out.length < max; j++) {
+            const b = cards[j];
+            const kb = castKey(b.name);
+            const la = [...ka].length, lb = [...kb].length;
+            if (lb < 4 || Math.abs(la - lb) > 2 || no.has(pair(a.id, b.id))) continue;
+            const d = editDistance(ka, kb);
+            if (d === 0 || d > 2 || d * 2 >= Math.min(la, lb)) continue;
+            if (placeMatch(a.place, b.place) || placeMatch(a.role, b.role)) out.push({ kind: 'similar', a, b });
+        }
+    }
+    if (lore?.entries?.size) {
+        const linked = new Set(cards.map(c => c.lore?.id).filter(Boolean));
+        const entries = [...lore.entries.values()].filter(e => !linked.has(e.id)).map(e => ({
+            e,
+            role: LORE_FIELD.role.exec(e.content)?.[1]?.trim(),
+            place: LORE_FIELD.place.exec(e.content)?.[1]?.trim(),
+            names: [...(e.names ?? []), e.title].filter(Boolean),
+        }));
+        for (const c of cards) {
+            if (out.length >= max) break;
+            if (c.lore || c.origin !== 'new' || !c.role || !c.place) continue;
+            for (const x of entries) {
+                if (no.has(pair(c.id, `lore:${x.e.id}`))) continue;
+                const place = x.place ? placeMatch(x.place, c.place) : x.names.some(n => placeMatch(n, c.place));
+                const role = x.role ? placeMatch(x.role, c.role) : x.names.some(n => placeMatch(n, c.role));
+                if (place && role) { out.push({ kind: 'lore', card: c, entry: x.e }); break; }
+            }
+        }
     }
     return out;
 }
