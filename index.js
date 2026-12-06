@@ -4713,28 +4713,34 @@ function renderTopbar() {
     if (barPanel.classList.contains('mh_open')) paintHubPanel(barPanel);
 }
 
-/** The registry's line in the panel: how many, what went last turn, on/off for this bot, open it, build it from older memories. */
+/**
+ * The registry in the panel: first whether it is on, with the switch; while on,
+ * how many, what went last turn, open it, build it from older memories. Off
+ * shows nothing more.
+ */
 function castPanelHtml(st) {
     const s = settings();
     const who = isGroup() ? 'กลุ่ม' : 'บอท';
-    if (!s.castEnabled) return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <span class="mh_tp_dim">ปิดอยู่ทั้งเครื่อง</span></span> <a href="#" data-mh="cast-on">เปิด</a></div>`;
-    const on = !botNoCast();
-    let info = '';
-    const extra = [];
-    if (on) {
-        const reg = castRegistry(st);
-        const cards = reg?.cards ?? [];
-        const sent = lastInjection?.cast?.sent?.length ?? 0;
-        const stale = cards.filter(c => c.loreState === 'stale').length;
-        const older = castPending(st).length;
-        info = `<b>${cards.length}</b> ตัว${sent ? ` · เทิร์นล่าสุดส่ง ${sent} ตัว` : ''}`;
-        if (!castInPrompt()) extra.push('<div class="mh_tp_dim">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม</div>');
-        if (stale) extra.push(`<div class="mh_bad"><i class="fa-solid fa-book"></i> lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว <a href="#" data-mh="cast">ดู</a></div>`);
-        if (older && castInPrompt()) extra.push(`<div class="mh_tp_dim">ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร ${busy ? '' : `<a href="#" data-mh="cast-build">สร้างจากความจำเดิม (~${Math.ceil(older / CAST_BATCH)} ครั้ง)</a>`}</div>`);
+    if (!s.castEnabled) {
+        return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <b>ปิดอยู่</b> <span class="mh_tp_dim">(ทั้งเครื่อง)</span></span>
+          <a href="#" data-mh="cast-on" title="เปิดทะเบียนตัวละครทั้งเครื่อง">เปิดใช้</a></div>`;
     }
-    return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: ${on ? info : '<span class="mh_tp_dim">ไม่ใช้กับ' + who + 'นี้</span>'}</span>
-        <label data-mh="cast-bot" title="ปิดได้ถ้าเรื่องนี้มีตัวละครน้อย (แท็ก memhub-nocast บนการ์ด)"><input type="checkbox"${on ? ' checked' : ''}> ใช้กับ${who}นี้</label>
-        ${on ? '<a href="#" data-mh="cast">เปิดทะเบียน</a>' : ''}</div>${extra.join('')}`;
+    if (botNoCast()) {
+        return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <b>ปิดอยู่</b> <span class="mh_tp_dim">(${who}นี้)</span></span>
+          <a href="#" data-mh="cast-bot" title="ใช้ทะเบียนตัวละครกับ${who}นี้อีกครั้ง">เปิดใช้</a></div>`;
+    }
+    const reg = castRegistry(st);
+    const cards = reg?.cards ?? [];
+    const sent = lastInjection?.cast?.sent?.length ?? 0;
+    const stale = cards.filter(c => c.loreState === 'stale').length;
+    const older = castPending(st).length;
+    const rows = [`<div class="mh_tp_dim">${cards.length} ตัว${sent ? ` · เทิร์นล่าสุดส่ง ${sent} ตัว` : ''} · <a href="#" data-mh="cast">เปิดทะเบียน</a></div>`];
+    if (!castInPrompt()) rows.push('<div class="mh_tp_dim">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม</div>');
+    if (stale) rows.push(`<div class="mh_bad"><i class="fa-solid fa-book"></i> lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว <a href="#" data-mh="cast">ดู</a></div>`);
+    if (older && castInPrompt()) rows.push(`<div class="mh_tp_dim">ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร ${busy ? '' : `<a href="#" data-mh="cast-build">สร้างจากความจำเดิม (~${Math.ceil(older / CAST_BATCH)} ครั้ง)</a>`}</div>`);
+    return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <b>เปิดอยู่</b></span>
+          <a href="#" data-mh="cast-bot" title="ไม่ใช้ทะเบียนตัวละครกับ${who}นี้ (แปะแท็ก memhub-nocast บนการ์ด) ความจำไม่หาย เปิดกลับได้เสมอ">ปิดกับ${who}นี้</a></div>
+        <div class="mh_tp_castinfo">${rows.join('')}</div>`;
 }
 
 /** Fills a panel (top bar or wand-menu popup) with the status and buttons of the open chat. */

@@ -344,3 +344,4 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
 .mh_carry label { display: block; margin: 0.3em 0; }
 .mh_carry label > .text_pole { width: 100%; box-sizing: border-box; }
 .mh_castmgr .mh_cast_suggest .mh_btns .menu_button { white-space: normal; overflow-wrap: anywhere; text-align: center; }
+:is(#mh_topbar_panel, .mh_hubpop) .mh_tp_castinfo { margin: 0 0 0.3em 0.9em; }
