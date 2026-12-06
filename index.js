@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.0'; // keep in sync with manifest.json
+const VERSION = '2.5.1'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -923,6 +923,9 @@ let lastCallPartial = false;
  * once on the same API with twice the limit before moving on, and if every
  * API only gives cut-off answers, the longest one is used (flagged).
  */
+/** The provider stopped at the token limit before any visible answer (thinking used it all). */
+const OUT_OF_TOKENS = /MAX_TOKENS|output_truncated|finish_reason["':\s]*length|maximum (?:output )?tokens/i;
+
 async function callModel(system, user, maxTokens, accept = out => !!String(out ?? '').trim(), complete = () => true, req = null, { partialNote = null } = {}) {
     const s = settings();
     const order = activeSources();
@@ -936,8 +939,19 @@ async function callModel(system, user, maxTokens, accept = out => !!String(out ?
         let limit = maxTokens;
         for (let round = 0; round < 2; round++) {
             try {
-                const out = await callOne(src, messages, limit, s.timeoutSec * 1000, req);
-                if (!String(out ?? '').trim()) throw new Error('ได้คำตอบว่าง (อาจโดน safety filter หรือโควต้าหมด)');
+                let out;
+                try {
+                    out = await callOne(src, messages, limit, s.timeoutSec * 1000, req);
+                } catch (e) {
+                    // a thinking model that spent the whole limit on reasoning: once more with twice the limit
+                    if (round === 0 && OUT_OF_TOKENS.test(errText(e))) { limit = Math.min(16000, limit * 2); console.warn(LOG, `no room left to answer, retrying with ${limit} tokens`); continue; }
+                    throw e;
+                }
+                if (!String(out ?? '').trim()) {
+                    // an empty answer is often the same thing (DeepSeek and others give no error, just no text)
+                    if (round === 0 && limit < 16000) { limit = Math.min(16000, limit * 2); console.warn(LOG, `empty answer, retrying with ${limit} tokens`); continue; }
+                    throw new Error('ได้คำตอบว่าง (อาจโดน safety filter โควต้าหมด หรือโมเดลใช้โทเคนไปกับการคิดจนหมด)');
+                }
                 if (!accept(out)) throw new Error('คำตอบไม่อยู่ในรูปแบบที่ต้องการ');
                 if (!complete(out)) {
                     if (!partial || out.length > partial.length) partial = out;
@@ -1905,7 +1919,8 @@ async function castBackfillBatch(batch) {
     if (known) parts.push(known);
     parts.push(`MEMORIES:\n${batch.map((m, i) => `[${i + 1}] ${m.title ? `${m.title}: ` : ''}${String(m.text ?? '').trim()}`).join('\n\n')}`);
     const system = ctx().substituteParams(buildCastBackfillPrompt({ self: castSelf() }));
-    const max = Math.max(settings().responseLength, batch.length * 400 + 400);
+    // at least what a summary gets: thinking models spend much of it before answering
+    const max = Math.max(wordBudget().response, batch.length * 400 + 800);
     const raw = await callModel(system, ctx().substituteParams(parts.join('\n\n')), max,
         out => parseCastBatch(out).size > 0,
         out => { const r = parseCastBatch(out); return r.size >= batch.length && [...r.values()].every(x => x.closed); },
@@ -1972,7 +1987,7 @@ function runCastBackfill({ quiet = false } = {}) {
             if (!e?.chatChanged) {
                 failed = true;
                 console.error(LOG, e);
-                lastJob = { ok: false, text: `สร้างทะเบียนตัวละครไม่สำเร็จ: ${failText(e, 'นี้')}`, at: Date.now() };
+                lastJob = { ok: false, text: `สร้างทะเบียนตัวละครไม่สำเร็จ: ${e?.blocked ? 'ความจำบางก้อนอาจโดนตัวกรองเนื้อหา หรือโมเดลใช้โทเคนไปกับการคิดจนหมด (ลองเพิ่ม Response length) — ' : ''}${errText(e)}`, at: Date.now() };
                 toast.err(`สร้างทะเบียนตัวละครไม่สำเร็จ (ที่ทำไปแล้วยังอยู่ กดสร้างต่อได้ในหน้าตัวละคร):\n${errText(e)}`, { timeOut: 15000 });
             }
         } finally {
@@ -3381,6 +3396,7 @@ function refreshUi() {
     const off = st ? offReason(st) : '';
     if (off) $('#mh_mode_hint').text(`${OFF_TH[off]}: ไม่สรุปเอง ไม่ถาม และไม่เตือน (กด "สรุปตอนนี้" เองได้)`);
     $('#mh_off_chat').prop({ checked: !!st?.off, disabled: !st });
+    $('#mh_cast').prop('checked', !!s.castEnabled);
     $('#mh_nocast_bot').prop({ checked: !!st && botNoCast(), disabled: !st || !s.castEnabled });
     $('#mh_other_chat').prop({ checked: !!st?.withOther, disabled: !st });
     $('#mh_off_bot').prop({ checked: !!st && botOff(), disabled: !st });
@@ -4583,6 +4599,10 @@ async function onHubClick(e, el) {
     else if (a === 'off-chat') toggleOff('chat', !state()?.off);
     else if (a === 'off-bot') toggleOff('bot', !botOff());
     else if (a === 'other-chat') setWithOther(!state()?.withOther);
+    else if (a === 'cast') await openCast();
+    else if (a === 'cast-on') { settings().castEnabled = true; saveSettings(); toast.info('เปิดทะเบียนตัวละครแล้ว'); refreshUi(); }
+    else if (a === 'cast-bot') { const off = !botNoCast(); if (setBotNoCast(off)) toast.info(off ? `ไม่ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว` : `ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว`); refreshUi(); }
+    else if (a === 'cast-build') await runCastBackfill({});
     else if (a === 'resume') { autoPausedUntil = 0; onMessageReceived(null, 'normal'); }
     else if (a === 'mod-del') {
         const id = t.closest('[data-id]')?.dataset.id;
@@ -4693,6 +4713,36 @@ function renderTopbar() {
     if (barPanel.classList.contains('mh_open')) paintHubPanel(barPanel);
 }
 
+/**
+ * The registry in the panel: first whether it is on, with the switch; while on,
+ * how many, what went last turn, open it, build it from older memories. Off
+ * shows nothing more.
+ */
+function castPanelHtml(st) {
+    const s = settings();
+    const who = isGroup() ? 'กลุ่ม' : 'บอท';
+    if (!s.castEnabled) {
+        return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <b>ปิดอยู่</b> <span class="mh_tp_dim">(ทั้งเครื่อง)</span></span>
+          <a href="#" data-mh="cast-on" title="เปิดทะเบียนตัวละครทั้งเครื่อง">เปิดใช้</a></div>`;
+    }
+    if (botNoCast()) {
+        return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <b>ปิดอยู่</b> <span class="mh_tp_dim">(${who}นี้)</span></span>
+          <a href="#" data-mh="cast-bot" title="ใช้ทะเบียนตัวละครกับ${who}นี้อีกครั้ง">เปิดใช้</a></div>`;
+    }
+    const reg = castRegistry(st);
+    const cards = reg?.cards ?? [];
+    const sent = lastInjection?.cast?.sent?.length ?? 0;
+    const stale = cards.filter(c => c.loreState === 'stale').length;
+    const older = castPending(st).length;
+    const rows = [`<div class="mh_tp_dim">${cards.length} ตัว${sent ? ` · เทิร์นล่าสุดส่ง ${sent} ตัว` : ''} · <a href="#" data-mh="cast">เปิดทะเบียน</a></div>`];
+    if (!castInPrompt()) rows.push('<div class="mh_tp_dim">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม</div>');
+    if (stale) rows.push(`<div class="mh_bad"><i class="fa-solid fa-book"></i> lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว <a href="#" data-mh="cast">ดู</a></div>`);
+    if (older && castInPrompt()) rows.push(`<div class="mh_tp_dim">ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร ${busy ? '' : `<a href="#" data-mh="cast-build">สร้างจากความจำเดิม (~${Math.ceil(older / CAST_BATCH)} ครั้ง)</a>`}</div>`);
+    return `<div class="mh_tp_off mh_tp_cast"><span>ทะเบียนตัวละคร: <b>เปิดอยู่</b></span>
+          <a href="#" data-mh="cast-bot" title="ไม่ใช้ทะเบียนตัวละครกับ${who}นี้ (แปะแท็ก memhub-nocast บนการ์ด) ความจำไม่หาย เปิดกลับได้เสมอ">ปิดกับ${who}นี้</a></div>
+        <div class="mh_tp_castinfo">${rows.join('')}</div>`;
+}
+
 /** Fills a panel (top bar or wand-menu popup) with the status and buttons of the open chat. */
 function paintHubPanel(el) {
     const s = settings();
@@ -4740,6 +4790,7 @@ function paintHubPanel(el) {
         <label data-mh="off-bot"><input type="checkbox"${botOff() ? ' checked' : ''}> ${isGroup() ? 'กลุ่ม' : 'บอท'}นี้ทุกแชท</label></div>
       <div class="mh_tp_off" title="แชทนี้มีสรุปภาพรวมจากที่อื่นอยู่แล้ว (เช่น ใน prompt ของการ์ด): ไม่ส่งเรื่องย่อของ Memory Hub ซ้ำ ความจำที่ดึงยังส่งตามปกติ">
         <label data-mh="other-chat"><input type="checkbox"${st.withOther ? ' checked' : ''}> มีสรุปจากที่อื่นแล้ว: ไม่ส่งเรื่องย่อซ้ำ</label></div>
+      ${castPanelHtml(st)}
       ${backlog ? `<div class="mh_bad"><i class="fa-solid fa-triangle-exclamation"></i> ค้าง ${pending} ข้อความ ถูกส่งเต็มทุกเทิร์น และข้อความเก่าอาจหลุดจาก context ก่อนถูกจำ <a href="#" data-mh="now">สรุปเลย</a></div>` : ''}
       ${jobHtml}
       <div class="mh_tp_btns">
