@@ -28,7 +28,7 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, arcBounds, blockKind, castCardText, castKey, clampCut, cleanKeys, cleanText, estimateArcs, foldCast, matchCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, blockKind, castCardText, castHasText, castKey, castStatus, clampCut, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
 import { allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.2.0'; // keep in sync with manifest.json
+const VERSION = '2.3.0'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -130,6 +130,8 @@ const DEFAULTS = Object.freeze({
     arcBudget: 800,         // tokens per recalled arc of the standard size
     castEnabled: true,      // cast registry: notes per character, cards for the ones in the scene
     castBudget: 1200,       // tokens for the cards sent per turn (no limit on how many cards)
+    castScene: true,        // also send the important characters at the place the story is now
+    castArchive: 10,        // minor characters not seen for this many memories are archived (0 = never)
     noCastBots: {},         // 'group:<id>' -> true: no cast registry (characters use the memhub-nocast card tag)
     style: 'modules',       // modules | custom
     defaultModules: null,   // module ids for bots without a choice; null = relationship (solo) / ensemble+story (group)
@@ -538,44 +540,145 @@ const castInPrompt = () => castOn() && !(settings().style === 'custom' && String
 const castSelf = () => !isGroup() && !activeModules().some(m => m.id === 'ensemble');
 const castExclude = () => { const c = ctx(); return [c.name1, castSelf() ? c.name2 : ''].filter(Boolean); };
 
+// The lorebooks this chat uses (the card's, its extra books, the chat's, the global
+// ones), as an index of the names they know. Refreshed on chat change, when a
+// lorebook is saved, before each summary, and at most once a minute while chatting.
+let lore = { chatId: null, index: null, version: 0, at: 0, dirty: true, books: [] };
+let loreLoading = null;
+let wiModule; // SillyTavern's world-info module, for extra and global books (null if it cannot be loaded)
+async function worldInfoModule() {
+    if (wiModule === undefined) { try { wiModule = await import('/scripts/world-info.js'); } catch { wiModule = null; } }
+    return wiModule;
+}
+function chatCharacters() {
+    const c = ctx();
+    if (!c.groupId) return [c.characters?.[c.characterId]].filter(Boolean);
+    const g = c.groups?.find(x => x.id === c.groupId);
+    return (g?.members ?? []).map(av => c.characters?.find(ch => ch.avatar === av)).filter(Boolean);
+}
+async function activeBookNames() {
+    const c = ctx();
+    const names = new Set();
+    const add = n => { if (typeof n === 'string' && n.trim()) names.add(n); };
+    const wi = await worldInfoModule();
+    for (const ch of chatCharacters()) {
+        add(ch.data?.extensions?.world);
+        const file = String(ch.avatar ?? '').replace(/\.[^.]+$/, '');
+        for (const b of wi?.world_info?.charLore?.find(x => x.name === file)?.extraBooks ?? []) add(b);
+    }
+    add(c.chatMetadata?.world_info);
+    for (const b of wi?.selected_world_info ?? []) add(b);
+    return [...names];
+}
+async function refreshLore(force = false) {
+    const chatId = ctx().chatId;
+    if (!chatId || !castOn()) return null;
+    if (!force && !lore.dirty && lore.chatId === chatId && Date.now() - lore.at < 60000) return lore.index;
+    if (loreLoading) return loreLoading;
+    loreLoading = (async () => {
+        const books = [];
+        for (const name of await activeBookNames()) {
+            try {
+                const data = await ctx().loadWorldInfo(name);
+                if (data?.entries) books.push({ name, entries: Object.values(data.entries) });
+            } catch { /* a missing book is simply not used */ }
+        }
+        if (ctx().chatId !== chatId) return lore.index;
+        const index = loreIndex(books);
+        // a new version only when what the books say changed, so the registry is not refolded each minute
+        const sig = [...index.entries.values()].map(e => `${e.id}:${e.hash}`).join(',') + [...index.keys.keys()].join(',');
+        const same = lore.chatId === chatId && lore.sig === sig;
+        lore = { chatId, index, sig, version: same ? lore.version : lore.version + 1, at: Date.now(), dirty: false, books: books.map(b => b.name) };
+        return index;
+    })();
+    try { return await loreLoading; } finally { loreLoading = null; }
+}
+const loreNow = () => (lore.chatId === ctx().chatId ? lore.index : null);
+
 let castCache = { chatId: null, sig: '', reg: null };
-/** The registry, folded from the memories' cast notes (kept until they change). */
+/** The registry, folded from the memories' cast notes and linked to the lorebooks (kept until either changes). */
 function castRegistry(st = state()) {
     if (!st) return null;
-    const sig = `${castExclude().join('|')}#${st.memories.map(m => (m.cast ? `${m.id}:${m.ts}` : '')).join(',')}#${JSON.stringify(st.castEdits ?? {})}`;
+    const sig = `${castExclude().join('|')}#${lore.chatId === ctx().chatId ? lore.version : -1}#${st.memories.map(m => (m.cast ? `${m.id}:${m.ts}` : '')).join(',')}#${JSON.stringify(st.castEdits ?? {})}`;
     if (castCache.chatId === ctx().chatId && castCache.sig === sig) return castCache.reg;
     const reg = foldCast(st.memories, { exclude: castExclude(), merges: st.castEdits?.merges, edits: st.castEdits?.edits });
+    applyLore(reg, loreNow());
     castCache = { chatId: ctx().chatId, sig, reg };
     return reg;
 }
-/** A card with nothing to say beyond its name is not worth a line. */
-const castHasText = c => !!(c.role || c.look || c.voice || c.now || c.ties || c.gone);
+/** Where the story is now: the place the newest memory ended at. */
+const castWhere = st => { for (let i = st.memories.length - 1; i >= 0; i--) if (st.memories[i].where) return st.memories[i].where; return ''; };
 
-/** The cards of the characters in `text` (in order of their last mention), for the summary call. */
+/**
+ * For the summary call: the cards of the characters in `text` (in order of their
+ * last mention), with the new lorebook text of those whose entry changed, and
+ * the lorebook names in `text` that have no card yet.
+ */
 function castKnown(text, max = 40) {
     const reg = castRegistry();
-    if (!reg?.cards.length) return '';
-    const byId = new Map(reg.cards.map(c => [c.id, c]));
-    const hits = [...matchCast(reg, text).entries()].sort((a, b) => b[1] - a[1]).slice(0, max);
-    const lines = hits.map(([id]) => byId.get(id)).filter(Boolean).map(c => castCardText(c, { full: true }));
-    return lines.length ? `KNOWN CHARACTERS (use these exact names; write only what is new or changed):\n${lines.join('\n')}` : '';
+    const idx = loreNow();
+    const parts = [];
+    if (reg?.cards.length) {
+        const byId = new Map(reg.cards.map(c => [c.id, c]));
+        const hits = [...matchCast(reg, text).entries()].sort((a, b) => b[1] - a[1]).slice(0, max);
+        const lines = hits.map(([id]) => byId.get(id)).filter(Boolean).map(c => {
+            const line = castCardText(c, { full: true });
+            const e = c.loreState === 'stale' ? idx?.entries.get(c.lore.id) : null;
+            return e ? `${line}\n  New lorebook text: ${cleanText(e.content, 600)}` : line;
+        });
+        if (lines.length) parts.push(`KNOWN CHARACTERS (use these exact names; write only what is new or changed):\n${lines.join('\n')}`);
+    }
+    if (idx?.keys.size) {
+        const linked = new Set((reg?.cards ?? []).map(c => c.lore?.id).filter(Boolean));
+        const seen = new Set();
+        const names = [];
+        for (const [id] of [...matchCast(idx, text).entries()].sort((a, b) => b[1] - a[1])) {
+            if (linked.has(id) || seen.has(id)) continue;
+            seen.add(id);
+            const e = idx.entries.get(id);
+            const name = e?.title && e.title.length <= 40 ? e.title : [...idx.keys].find(([, v]) => v === id)?.[0];
+            if (name) names.push(name);
+            if (names.length >= 20) break;
+        }
+        if (names.length) parts.push(`LOREBOOK NAMES in these messages (the lorebook already says who they are): ${names.join(', ')}`);
+    }
+    return parts.join('\n\n');
+}
+
+/** Each note about a lorebook character keeps the fingerprint of the entry it was written against. */
+function castStamp(cast) {
+    const idx = loreNow();
+    const reg = castRegistry();
+    if (!idx) return cast;
+    for (const d of cast) {
+        let id;
+        for (const n of [d.name, d.was, ...(d.aka ?? [])].filter(Boolean)) {
+            const k = castKey(n);
+            const card = reg?.cards.find(c => c.id === reg.keys.get(k));
+            id = card?.lore?.id ?? (idx.ambiguous.has(k) ? undefined : idx.keys.get(k));
+            if (id) break;
+        }
+        const e = id ? idx.entries.get(id) : null;
+        if (e) d.lh = e.hash;
+    }
+    return cast;
 }
 
 /**
- * A note about a known character the chunk never names is dropped: a model
- * asked for the cast sometimes lists everyone it remembers. A new character is
- * kept, since one without a name yet is labelled by a description the text may
- * word differently.
+ * A note about a character the chunk never names is dropped: a model asked for
+ * the cast sometimes lists everyone it remembers. The exception is a newcomer
+ * introduced with a role or a look: one without a name yet is labelled by a
+ * description the text may word differently.
  */
 function castKeep(cast, body) {
     const text = String(body ?? '').normalize('NFC').toLowerCase();
     const reg = castRegistry();
-    if (!reg?.cards.length) return cast ?? [];
     const named = n => { const k = castKey(n); return k.length >= 2 && text.includes(k); };
-    const hit = matchCast(reg, text);
+    const hit = reg ? matchCast(reg, text) : new Map();
     return (cast ?? []).filter(d => {
-        const id = reg.keys.get(castKey(d.name)) ?? (d.was ? reg.keys.get(castKey(d.was)) : undefined);
-        return id === undefined || hit.has(id) || named(d.name) || (d.aka ?? []).some(named);
+        if (named(d.name) || (d.was && named(d.was)) || (d.aka ?? []).some(named)) return true;
+        const id = reg?.keys.get(castKey(d.name)) ?? (d.was ? reg?.keys.get(castKey(d.was)) : undefined);
+        return id !== undefined ? hit.has(id) : !!(d.role || d.look);
     });
 }
 
@@ -589,18 +692,25 @@ function castKeep(cast, body) {
 async function selectCast(st, recent) {
     const out = { text: '', tokens: 0, sent: [], skipped: [], aliases: [] };
     if (!castOn()) return out;
+    await refreshLore();
     const reg = castRegistry(st);
     if (!reg?.cards.length) return out;
+    const s = settings();
     const byId = new Map(reg.cards.map(c => [c.id, c]));
     const all = recent.join('\n');
     const hits = matchCast(reg, all);
-    if (!hits.size) return out;
+    // important characters at the place the story is now, or at a place just named
+    const scene = s.castScene ? sceneCast(reg, { where: castWhere(st), text: recent[recent.length - 1] ?? '', nowIdx: st.memories.length - 1, archiveAfter: s.castArchive }) : new Map();
+    for (const id of hits.keys()) scene.delete(id);
+    if (!hits.size && !scene.size) return out;
     const inLast = matchCast(reg, recent[recent.length - 1] ?? '');
-    const order = [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => byId.get(id)).filter(c => c && !c.hidden);
+    const named = [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => byId.get(id)).filter(c => c && !c.hidden);
     const lower = all.normalize('NFC').toLowerCase();
-    for (const c of order) for (const n of [c.name, ...c.aka]) if (!lower.includes(castKey(n))) out.aliases.push(n);
+    for (const c of named) for (const n of [c.name, ...c.aka]) if (!lower.includes(castKey(n))) out.aliases.push(n);
+    const order = [...named, ...[...scene.keys()].map(id => byId.get(id)).filter(Boolean).sort((a, b) => b.lastIdx - a.lastIdx)];
+    const why = c => (scene.has(c.id) ? `อยู่ที่ ${scene.get(c.id)}` : inLast.has(c.id) ? 'ถูกพูดถึงในข้อความล่าสุด' : 'ถูกพูดถึงในข้อความก่อนหน้า');
 
-    const budget = settings().castBudget;
+    const budget = s.castBudget;
     let used = await countTokens(CAST_HEADER);
     const items = [];
     for (const c of order.filter(castHasText)) {
@@ -608,12 +718,12 @@ async function selectCast(st, recent) {
         const t = await countTokens(short);
         if (used + t > budget) { out.skipped.push(c.name); continue; }
         used += t;
-        items.push({ c, short, t, full: false, want: inLast.has(c.id) });
+        items.push({ c, short, t, full: false, want: inLast.has(c.id), scene: scene.has(c.id) });
     }
     // full cards for the characters named in the last message, then for the rest, while there is room
     for (const pass of [true, false]) {
         for (const it of items) {
-            if (it.full || it.want !== pass) continue;
+            if (it.full || it.scene || it.want !== pass) continue;
             const long = castCardText(it.c, { full: true });
             if (long === it.short) continue;
             const t = await countTokens(long);
@@ -625,7 +735,7 @@ async function selectCast(st, recent) {
     if (!items.length) return out;
     out.text = `${CAST_HEADER}\n${items.map(it => it.short).join('\n')}`;
     out.tokens = used;
-    out.sent = items.map(it => ({ id: it.c.id, name: it.c.name, full: it.full, why: inLast.has(it.c.id) ? 'ข้อความล่าสุด' : 'ข้อความก่อนหน้า' }));
+    out.sent = items.map(it => ({ id: it.c.id, name: it.c.name, full: it.full, why: why(it.c) }));
     return out;
 }
 
@@ -883,7 +993,7 @@ function transcript(start, end) {
 function fill(template, withOverview) {
     const w = wordBudget();
     const p = String(template)
-        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules()) : '')
+        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { cast: castInPrompt() }) : '')
         .replaceAll('{{overview_format}}', withOverview ? OVERVIEW_FORMAT : '')
         .replaceAll('{{overview_words}}', String(w.overview))
         .replaceAll('{{memory_words}}', String(w.memory))
@@ -923,7 +1033,11 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
     if (withOverview) parts.push(`PREVIOUS OVERVIEW:\n${st.overview.trim() || '(none yet — this is the start of the story)'}`);
     if (prev) parts.push(`PREVIOUS MEMORY (for continuity, do not repeat it):\n${memoryBlock(prev)}`);
     const withCast = castInPrompt();
-    if (withCast) { const known = castKnown(body); if (known) parts.push(known); }
+    if (withCast) {
+        await refreshLore(true);
+        const known = castKnown(body);
+        if (known) parts.push(known);
+    }
     // the preset route sends the messages as chat turns instead of this transcript;
     // hidden messages are not chat turns, so a range with any goes the plain way
     const hasHidden = ctx().chat.slice(start, end + 1).some(m => m?.is_system && isStory(m));
@@ -941,7 +1055,7 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
     const parsed = parseSummary(raw);
     const keys = cleanKeys(parsed.keys, mainNames());
     // the memory's cast notes ([] = asked, nothing new): the registry is folded from them
-    const cast = withCast ? { cast: castKeep(parsed.cast, body), where: parsed.where || undefined } : {};
+    const cast = withCast ? { cast: castStamp(castKeep(parsed.cast, body)), where: parsed.where || undefined } : {};
     const cur = state();
     let mem;
     if (replaceId) {
@@ -1470,7 +1584,7 @@ function fillArc(template, { min, max, withOverview }) {
         .replaceAll('{{arc_max}}', String(max))
         .replaceAll('{{arc_words}}', span(p.wordsFor, '–'))
         .replaceAll('{{arc_bullets}}', span(p.bulletsFor, '–'))
-        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { anchor: true }) : '')
+        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { anchor: true, cast: castInPrompt() }) : '')
         .replaceAll('{{overview_format}}', withOverview ? OVERVIEW_FORMAT : '')
         .replaceAll('{{overview_words}}', String(wordBudget().overview));
     return ctx().substituteParams(t);
@@ -1584,7 +1698,7 @@ async function anchorOverview() {
     if (st.arcs.length) parts.push(`EARLIER ARCS (story order):\n${await compactArcs(st.arcs)}`);
     if (after.length) parts.push(`MEMORIES (after the arcs, story order):\n${after.map(memoryBlock).join('\n')}`);
     const system = ctx().substituteParams(String(PROMPT_ANCHOR)
-        .replaceAll('{{overview_rule}}', buildOverviewRule(activeModules(), { anchor: true }))
+        .replaceAll('{{overview_rule}}', buildOverviewRule(activeModules(), { anchor: true, cast: castInPrompt() }))
         .replaceAll('{{overview_words}}', String(wordBudget().overview)));
     const raw = await callModel(system, ctx().substituteParams(parts.join('\n\n')), wordBudget().response,
         out => !!parseSummary(out).overview, out => isComplete(out, { memory: false, overview: true }));
@@ -2758,6 +2872,8 @@ function renderSettings() {
           <small class="mh_hint">ตอนสรุป AI จดว่าตัวละครแต่ละตัวเป็นใคร และตอนนี้เป็นยังไง ทุกเทิร์นส่งการ์ดเฉพาะตัวที่ถูกพูดถึง และใช้ชื่อเรียกอื่นช่วยดึงความจำ ไม่เรียก API เพิ่ม</small>
           <label class="checkbox_label"><input type="checkbox" id="mh_cast"> ใช้ทะเบียนตัวละคร</label>
           <label class="checkbox_label" title="แปะแท็ก memhub-nocast ให้การ์ด (ติดไปกับไฟล์การ์ด)"><input type="checkbox" id="mh_nocast_bot"> ไม่ใช้กับบอทนี้</label>
+          <label class="checkbox_label" title="ส่งการ์ดสั้นของตัวสำคัญที่อยู่ที่เดียวกับฉากตอนนี้ หรือที่สถานที่ที่เพิ่งถูกพูดถึง แม้ยังไม่มีใครเอ่ยชื่อ เช่น กลับไปที่โรงเตี๊ยมแล้วเจ้าของร้านคนเดิมยังอยู่"><input type="checkbox" id="mh_castscene"> ส่งตัวสำคัญที่อยู่ในสถานที่เดียวกับฉากด้วย</label>
+          ${numberRow('mh_castarchive', 'เก็บตัวประกอบเข้ากรุหลังไม่เห็น (ก้อน)', 'ตัวประกอบที่ไม่ได้ออกฉากนานเท่านี้ถูกซ่อนจากรายการและไม่ถูกส่งตามสถานที่ ยังถูกส่งเมื่อมีคนพูดถึงชื่อ 0 = ไม่เก็บ', 0, 200)}
           ${numberRow('mh_castbudget', 'งบโทเคนการ์ดตัวละคร', 'ต่อเทิร์น ไม่จำกัดจำนวนการ์ด ทุกตัวที่ถูกพูดถึงได้อย่างน้อยหนึ่งบรรทัดก่อน แล้วตัวที่ถูกพูดถึงในข้อความล่าสุดได้การ์ดเต็ม', 200, 8000)}
 
           <h4>API ที่ใช้สรุป (เรียงตามลำดับ ตัวแรกพังจะใช้ตัวถัดไป)</h4>
@@ -2851,6 +2967,8 @@ function renderSettings() {
     bindNum('#mh_budget', 'recallBudget', 100, 8000);
     bindCheck('#mh_cast', 'castEnabled');
     bindNum('#mh_castbudget', 'castBudget', 200, 8000);
+    bindCheck('#mh_castscene', 'castScene');
+    bindNum('#mh_castarchive', 'castArchive', 0, 200);
     $('#mh_nocast_bot').on('change', function () { if (setBotNoCast(this.checked)) toast.info(this.checked ? `ไม่ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว` : `ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว`); refreshUi(); });
     bindNum('#mh_qdepth', 'queryDepth', 1, 20);
     bindNum('#mh_timeout', 'timeoutSec', 15, 600);
@@ -3282,7 +3400,7 @@ async function showLastInjection() {
         + (li.arcSkipped ?? []).map(a => `<li class="mh_skip"><i class="fa-solid fa-book"></i> ภาค: <b>${esc(a.title)}</b> <small>เกี่ยวข้อง (${esc(a.why.join(' · '))}) แต่ยาว ~${a.tokens} โทเคน เกินงบดึงภาคที่เหลือ ~${a.room} จึงไม่ได้ส่ง</small></li>`).join('');
     const cs = li.cast ?? { sent: [], skipped: [], aliases: [] };
     const castRows = cs.sent.length || cs.skipped.length ? `<h4>การ์ดตัวละครที่ส่ง (${cs.sent.length})</h4><ul>
-        ${cs.sent.map(x => `<li><b>${esc(x.name)}</b> <small>${x.full ? 'การ์ดเต็ม' : 'บรรทัดเดียว'} · ถูกพูดถึงใน${esc(x.why)}</small></li>`).join('')}
+        ${cs.sent.map(x => `<li><b>${esc(x.name)}</b> <small>${x.full ? 'การ์ดเต็ม' : 'บรรทัดเดียว'} · ${esc(x.why)}</small></li>`).join('')}
         ${cs.skipped.length ? `<li class="mh_skip">เกินงบ ไม่ได้ส่ง: ${esc(cs.skipped.join(', '))} <small>(เพิ่ม "งบโทเคนการ์ดตัวละคร" ในการตั้งค่า)</small></li>` : ''}
       </ul>${cs.aliases.length ? `<small>ใช้ชื่อเรียกอื่นช่วยค้นความจำ: ${esc(cs.aliases.join(', '))}</small>` : ''}` : '';
     const html = `<div class="mh_preview">
@@ -3303,31 +3421,45 @@ async function showLastInjection() {
 const CAST_PAGE = 60;
 const CAST_FIELDS_TH = [['role', 'บทบาท'], ['look', 'หน้าตา'], ['voice', 'วิธีพูด'], ['place', 'อยู่ที่'], ['now', 'ตอนนี้'], ['ties', 'ความสัมพันธ์']];
 
-function castCardHtml(c, sent, byMem) {
+const LORE_TH = {
+    stale: ['lorebook อัปเดตแล้ว', 'เอนทรีของตัวนี้ใน lorebook ถูกแก้หลังจากที่จดไว้ ตอนส่งให้บอทจะบอกว่าถ้าขัดกันให้เชื่อ lorebook และการสรุปครั้งถัดไปที่ตัวนี้ออกฉากจะจดใหม่โดยนับจาก lorebook ฉบับใหม่ หรือกด "เริ่มนับใหม่จาก lorebook"'],
+    moved: ['ย้ายไป lorebook แล้ว', 'ตัวละครที่เรื่องนี้สร้างขึ้น และตอนนี้มีเอนทรีใน lorebook แล้ว จึงไม่ส่งหน้าตาและวิธีพูดซ้ำ ส่งแค่สิ่งที่เปลี่ยนในเรื่อง'],
+    lost: ['เอนทรี lorebook หายไป', 'เคยมีเอนทรีใน lorebook แต่ตอนนี้ถูกลบ ปิด หรือ lorebook ไม่ได้เปิดกับแชทนี้ จึงส่งการ์ดเต็มจากที่ทะเบียนจดไว้แทน'],
+};
+const CAST_FILTERS = [
+    ['', 'ทั้งหมด (ไม่รวมที่เก็บเข้ากรุ)'], ['sent', 'ส่งในเทิร์นล่าสุด'], ['major', 'ตัวสำคัญ'], ['minor', 'ตัวประกอบ'],
+    ['new', 'สร้างในเรื่องนี้'], ['lore', 'มีใน lorebook'], ['stale', 'lorebook อัปเดตแล้ว'], ['archived', 'เก็บเข้ากรุ'], ['gone', 'เสียชีวิต / ออกจากเรื่อง'],
+];
+
+function castCardHtml(c, sent, byMem, status) {
     const where = id => { const m = byMem.get(id); return !m ? '' : m.end >= 0 ? `#${m.start}–#${m.end}` : m.title; };
+    const badge = (text, title = '', warn = false) => `<span class="mh_trunc${warn ? '' : ' mh_soft'}"${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</span>`;
     const badges = [
-        c.origin === 'new' ? 'สร้างในเรื่องนี้' : c.origin === 'canon' ? 'ตามต้นฉบับ' : '',
-        c.tier === 'major' ? 'ตัวสำคัญ' : c.tier === 'minor' ? 'ตัวประกอบ' : '',
-        c.gone === 'dead' ? 'เสียชีวิตแล้ว' : c.gone === 'left' ? 'ออกจากเรื่องแล้ว' : '',
-    ].filter(Boolean).map(b => `<span class="mh_trunc mh_soft">${esc(b)}</span>`).join(' ');
-    const rows = CAST_FIELDS_TH.filter(([f]) => c[f]).map(([f, th]) => `<div class="mh_cast_row"><span class="mh_cast_label">${th}</span> ${esc(c[f])}</div>`).join('');
+        c.lore ? badge('lorebook', `${c.lore.book}${c.lore.title ? ` · ${c.lore.title}` : ''}`) : c.origin === 'new' ? badge('สร้างในเรื่องนี้') : c.origin === 'canon' ? badge('ตามต้นฉบับ') : '',
+        c.loreState && LORE_TH[c.loreState] ? badge(LORE_TH[c.loreState][0], LORE_TH[c.loreState][1], c.loreState === 'stale') : '',
+        badge(status.major ? 'ตัวสำคัญ' : 'ตัวประกอบ', status.major ? '' : 'ส่งเมื่อถูกพูดถึงเท่านั้น'),
+        status.archived ? badge('เก็บเข้ากรุ', `ไม่ได้ออกฉากมา ${settings().castArchive} ก้อนขึ้นไป ยังถูกส่งเมื่อมีคนพูดถึง`) : '',
+        c.gone === 'dead' ? badge('เสียชีวิตแล้ว') : c.gone === 'left' ? badge('ออกจากเรื่องแล้ว') : '',
+    ].filter(Boolean).join(' ');
+    // a lorebook character's role/look/voice are not sent (the lorebook says who they are)
+    const rows = CAST_FIELDS_TH.filter(([f]) => c[f]).map(([f, th]) => `<div class="mh_cast_row${c.lore && ['role', 'look', 'voice'].includes(f) ? ' mh_cast_aka' : ''}"><span class="mh_cast_label">${th}</span> ${esc(c[f])}</div>`).join('');
     const seen = c.seen > 1 ? `ออกฉาก ${c.seen} ก้อน · ครั้งแรก ${esc(where(c.first))} · ล่าสุด ${esc(where(c.last))}` : `ออกฉากที่ ${esc(where(c.first))}`;
-    return `<div class="mh_card mh_cast${sent ? ' mh_recalled' : ''}">
+    return `<div class="mh_card mh_cast${sent ? ' mh_recalled' : ''}" data-cast="${esc(c.id)}">
       <div class="mh_card_head"><span class="mh_cast_name">${esc(c.name)}</span> ${badges}</div>
       ${c.aka.length ? `<div class="mh_cast_aka">ชื่อเรียกอื่น: ${esc(c.aka.join(', '))}</div>` : ''}
-      ${rows || '<div class="mh_cast_row mh_cast_aka">ยังไม่มีรายละเอียด</div>'}
+      ${rows || `<div class="mh_cast_row mh_cast_aka">${c.lore ? 'เรื่องยังไม่เปลี่ยนอะไรจาก lorebook' : 'ยังไม่มีรายละเอียด'}</div>`}
       <div class="mh_arc_meta">${seen}</div>
-      ${sent ? `<small class="mh_tag">ถูกส่งในเทิร์นล่าสุด (${sent.full ? 'การ์ดเต็ม' : 'บรรทัดเดียว'})</small>` : ''}
+      ${c.loreState === 'stale' ? '<div class="mh_btns"><div class="menu_button mh_cast_reset" title="ไม่นับสิ่งที่จดไว้ก่อนหน้า เริ่มจาก lorebook ฉบับใหม่ (ไม่เสีย API)"><i class="fa-solid fa-rotate-left"></i> เริ่มนับใหม่จาก lorebook</div></div>' : ''}
+      ${sent ? `<small class="mh_tag">ถูกส่งในเทิร์นล่าสุด (${sent.full ? 'การ์ดเต็ม' : 'บรรทัดเดียว'} · ${esc(sent.why)})</small>` : ''}
     </div>`;
 }
 
-/** The registry, read-only for now: who is who, how they are now, when they were last seen. */
+/** The registry: who is who, how they are now, when they were last seen, and how they stand with the lorebook. */
 async function openCast() {
     const st = state();
     if (!st) return toast.warn('เปิดแชทก่อน');
     const { Popup, POPUP_TYPE } = ctx();
-    const reg = castRegistry(st);
-    const cards = reg?.cards ?? [];
+    await refreshLore(true);
     const noted = st.memories.filter(m => Array.isArray(m.cast)).length;
     const older = st.memories.filter(m => m.source === 'auto' && !Array.isArray(m.cast) && String(m.text ?? '').trim()).length;
     const root = document.createElement('div');
@@ -3335,28 +3467,62 @@ async function openCast() {
     const status = !castOn()
         ? `<div class="mh_bad">ทะเบียนตัวละครปิดอยู่${botNoCast() ? ' สำหรับบอทนี้' : ''} (เปิดได้ที่ Extensions → Memory Hub → ทะเบียนตัวละคร)</div>`
         : !castInPrompt() ? '<div class="mh_bad">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม (ใช้แบบโมดูลเพื่อให้จด)</div>' : '';
+    const books = lore.chatId === ctx().chatId && lore.books.length ? `<div>เทียบกับ lorebook: ${esc(lore.books.join(', '))}</div>` : '';
     root.innerHTML = `
       <h3><i class="fa-solid fa-users"></i> ตัวละครในแชทนี้</h3>
-      <div class="mh_mgr_status">${cards.length} ตัว · จากความจำ ${noted} ก้อน${older ? ` · ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร` : ''}${status}</div>
-      <div class="mh_list_head"><b>ค้นหา</b> <input class="text_pole mh_search" placeholder="ชื่อ ชื่อเรียกอื่น บทบาท…"></div>
+      <div class="mh_mgr_status"></div>
+      <div class="mh_list_head"><input class="text_pole mh_search" placeholder="ค้นหาชื่อ ชื่อเรียกอื่น บทบาท…"></div>
+      <select class="text_pole mh_cast_filter">${CAST_FILTERS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
       <div class="mh_list"></div>`;
     const sent = new Map((lastInjection?.cast?.sent ?? []).map(x => [x.id, x]));
     const byMem = new Map(st.memories.map(m => [m.id, m]));
     let shown = CAST_PAGE;
     let filter = '';
+    let kind = '';
     const list = root.querySelector('.mh_list');
+    const head = root.querySelector('.mh_mgr_status');
     const draw = () => {
+        const cur = state();
+        if (!cur) return;
+        const cards = castRegistry(cur)?.cards ?? [];
+        const nowIdx = cur.memories.length - 1;
+        const stat = new Map(cards.map(c => [c.id, castStatus(c, nowIdx, settings().castArchive)]));
+        const archived = cards.filter(c => stat.get(c.id).archived).length;
+        const stale = cards.filter(c => c.loreState === 'stale').length;
+        head.innerHTML = `${cards.length} ตัว${archived ? ` (เก็บเข้ากรุ ${archived})` : ''} · จากความจำ ${noted} ก้อน${older ? ` · ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร` : ''}`
+            + (stale ? `<div class="mh_bad">lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว</div>` : '') + books + status;
         const f = castKey(filter);
-        const match = c => !f || [c.name, ...c.aka, c.role, c.now, c.place].some(x => castKey(x).includes(f));
+        const is = {
+            '': c => !stat.get(c.id).archived, sent: c => sent.has(c.id), major: c => stat.get(c.id).major, minor: c => !stat.get(c.id).major,
+            new: c => c.origin === 'new' && !c.lore, lore: c => !!c.lore, stale: c => c.loreState === 'stale', archived: c => stat.get(c.id).archived, gone: c => !!c.gone,
+        }[kind] ?? (() => true);
+        const match = c => is(c) && (!f || [c.name, ...c.aka, c.role, c.now, c.place].some(x => castKey(x).includes(f)));
         // sent last turn on top, then the most recently seen
         const rows = cards.filter(match).sort((a, b) => (sent.has(b.id) - sent.has(a.id)) || (b.lastIdx - a.lastIdx));
-        list.innerHTML = rows.slice(0, shown).map(c => castCardHtml(c, sent.get(c.id), byMem)).join('')
+        list.innerHTML = rows.slice(0, shown).map(c => castCardHtml(c, sent.get(c.id), byMem, stat.get(c.id))).join('')
             + (rows.length > shown ? `<div class="menu_button mh_more">แสดงเพิ่มอีก ${Math.min(CAST_PAGE, rows.length - shown)} (เหลือ ${rows.length - shown})</div>` : '')
-            || `<div class="mh_empty">${f ? 'ไม่พบ' : 'ยังไม่มีตัวละครในทะเบียน ทะเบียนจะเติมเองทุกครั้งที่สรุปความจำก้อนใหม่'}</div>`;
+            || `<div class="mh_empty">${f || kind ? 'ไม่พบ' : 'ยังไม่มีตัวละครในทะเบียน ทะเบียนจะเติมเองทุกครั้งที่สรุปความจำก้อนใหม่'}</div>`;
     };
     draw();
     root.querySelector('.mh_search').addEventListener('input', e => { filter = e.target.value; shown = CAST_PAGE; draw(); });
-    root.addEventListener('click', e => { if (e.target instanceof Element && e.target.closest('.mh_more')) { shown += CAST_PAGE; draw(); } });
+    root.querySelector('.mh_cast_filter').addEventListener('change', e => { kind = e.target.value; shown = CAST_PAGE; draw(); });
+    root.addEventListener('click', e => {
+        const t = e.target;
+        if (!(t instanceof Element)) return;
+        if (t.closest('.mh_more')) { shown += CAST_PAGE; draw(); return; }
+        if (t.closest('.mh_cast_reset')) {
+            const cur = state();
+            const card = castRegistry(cur)?.cards.find(c => c.id === t.closest('.mh_cast')?.dataset.cast);
+            if (!card?.lore) return;
+            // notes up to the last one no longer count; the card starts from the lorebook text of now
+            cur.castEdits ??= {};
+            cur.castEdits.edits ??= {};
+            cur.castEdits.edits[card.id] = { ...(cur.castEdits.edits[card.id] ?? {}), resetAt: card.last, lh: card.lore.hash };
+            saveState();
+            toast.ok(`${card.name}: เริ่มนับใหม่จาก lorebook แล้ว`);
+            draw();
+        }
+    });
     await new Popup(root, POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'ปิด' }).show();
 }
 
@@ -4248,7 +4414,10 @@ jQuery(() => {
         // the Top Info Bar may load after us, or be switched on/off later
         setInterval(() => { if (settings().topbar || hubPop) renderTopbar(); else { renderWand(); announceStatus(); } }, 2000);
         eventSource.on(E.MESSAGE_DELETED, () => reconcile({ announce: true }));
+        // a lorebook saved or switched: the registry looks again before the next turn
+        for (const ev of [E.WORLDINFO_UPDATED, E.WORLDINFO_SETTINGS_UPDATED, E.CHARACTER_EDITED]) if (ev) eventSource.on(ev, () => { lore.dirty = true; });
         eventSource.on(E.CHAT_CHANGED, () => {
+            lore.dirty = true;
             clearPrompts();
             lastInjection = null;
             cancelRequested = true;

@@ -234,6 +234,9 @@ export function takeCast(body) {
  */
 export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {}) {
     const ban = new Set([...exclude, '{{user}}', '{{char}}', 'user', 'char'].map(castKey).filter(Boolean));
+    // "start over from the lorebook": a card's notes up to this memory no longer count
+    const memIdx = new Map((memories ?? []).map((m, i) => [m?.id, i]));
+    const resetAt = new Map(Object.entries(edits ?? {}).filter(([, e]) => e?.resetAt && memIdx.has(e.resetAt)).map(([id, e]) => [id, memIdx.get(e.resetAt)]));
     const cards = new Map();
     const keys = new Map();
     const ambiguous = new Set();
@@ -268,11 +271,15 @@ export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {
             const addAka = n => { const k = castKey(n); if (k && k !== castKey(card.name) && !card.aka.some(x => castKey(x) === k)) card.aka.push(String(n).trim()); };
             // a description that just got a name, or a real name revealed: the new name takes over, the old one stays as an alias
             if (fresh && castKey(card.name) !== nk) { addAka(card.name); card.name = d.name; card.aka = card.aka.filter(x => castKey(x) !== nk); }
-            if (d.sync) { for (const f of CAST_TEXT) delete card[f]; delete card.gone; }
-            for (const f of CAST_TEXT) if (d[f]) card[f] = d[f];
+            const skip = (resetAt.get(card.id) ?? -1) >= idx;
+            if (d.sync && !skip) { for (const f of CAST_TEXT) delete card[f]; delete card.gone; }
+            if (!skip) {
+                for (const f of CAST_TEXT) if (d[f]) card[f] = d[f];
+                if (d.gone !== undefined) { if (d.gone) card.gone = d.gone; else delete card.gone; }
+                if (d.lh) card.lh = d.lh; // the lorebook text this note was written against
+            }
             if (d.origin) card.origin = d.origin;
             if (d.tier) card.tier = d.tier;
-            if (d.gone !== undefined) { if (d.gone) card.gone = d.gone; else delete card.gone; }
             if (castKey(d.name) !== castKey(card.name)) addAka(d.name);
             if (d.was) addAka(d.was);
             for (const a of d.aka ?? []) addAka(a);
@@ -287,6 +294,9 @@ export function foldCast(memories, { exclude = [], merges = {}, edits = {} } = {
         const card = cards.get(id);
         if (!card || !e) continue;
         for (const [f, v] of Object.entries(e)) {
+            if (f === 'resetAt') continue;
+            // the lorebook text a reset started from, until a newer note carries its own
+            if (f === 'lh') { if (!card.lh) card.lh = v; continue; }
             if (f === 'aka' && Array.isArray(v)) { card.aka = [...v]; for (const a of v) claim(castKey(a), id); }
             else if (v === null) delete card[f];
             else card[f] = v;
@@ -329,17 +339,129 @@ export function matchCast(registry, text) {
  * the prompt; the values are in the story's language.
  */
 export function castCardText(card, { full = true } = {}) {
+    // the lorebook already says who a lorebook character is: only what this story changed
+    const lore = !!card.lore;
     const name = full && card.aka?.length ? `${card.name} (${card.aka.slice(0, 4).join(', ')})` : card.name;
-    const who = full ? [card.role, card.look, card.voice].filter(Boolean).join('; ') : '';
+    const who = full && !lore ? [card.role, card.look, card.voice].filter(Boolean).join('; ') : '';
     const bits = [];
     if (card.gone === 'dead') bits.push('DEAD');
     else if (card.gone === 'left') bits.push('has left the story');
     if (card.now) bits.push(`now: ${card.now}`);
     if (card.ties) bits.push(`ties: ${card.ties}`);
     if (full && card.place && !card.gone) bits.push(`at: ${card.place}`);
-    if (!full && !card.now && !card.ties && card.role) bits.push(card.role);
-    const tag = full && card.origin === 'new' ? ' [invented in this story]' : '';
+    if (!full && !lore && !card.now && !card.ties && card.role) bits.push(card.role);
+    const tag = card.loreState === 'stale' ? ' [lorebook updated after this note: where they differ, the lorebook wins]'
+        : lore ? (full ? ' [lorebook]' : '')
+            : full && card.origin === 'new' ? ' [invented in this story]' : '';
     return `• ${name}${who ? ` — ${who}` : ''}${bits.length ? ` · ${bits.join(' · ')}` : ''}${tag}`;
+}
+
+/** Has the card anything to say beyond its name? (for a lorebook character, only what the story changed) */
+export const castHasText = c => !!(c.now || c.ties || c.gone || c.place || (!c.lore && (c.role || c.look || c.voice)));
+
+/** Short, stable fingerprint of a text (FNV-1a), to notice a lorebook entry that changed. */
+export function hashText(text) {
+    let h = 0x811c9dc5;
+    const s = String(text ?? '');
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return (h >>> 0).toString(36);
+}
+
+/**
+ * The names the active lorebooks know: every entry's keys and short title
+ * (regex keys and names under 3 letters are left out). Shaped like a registry
+ * ({keys, ambiguous}) so matchCast can find them in a text.
+ * @param {Array<{name:string, entries:object[]}>} books
+ */
+export function loreIndex(books) {
+    const keys = new Map();
+    const ambiguous = new Set();
+    const entries = new Map();
+    for (const b of books ?? []) {
+        for (const x of b?.entries ?? []) {
+            if (!x || x.disable || !String(x.content ?? '').trim()) continue;
+            const id = `${b.name}#${x.uid}`;
+            const title = String(x.comment ?? '').trim();
+            entries.set(id, { id, book: b.name, uid: x.uid, title, hash: hashText(x.content), content: String(x.content) });
+            const names = [...(Array.isArray(x.key) ? x.key : []), ...(title && title.length <= 40 ? [title] : [])];
+            for (const n of names) {
+                const raw = String(n ?? '').trim();
+                if (!raw || /^\/.+\/[a-z]*$/i.test(raw)) continue;
+                const k = castKey(raw);
+                if (k.length < 3) continue;
+                const had = keys.get(k);
+                if (had === undefined) keys.set(k, id);
+                else if (had !== id) ambiguous.add(k);
+            }
+        }
+    }
+    return { keys, ambiguous, entries };
+}
+
+/**
+ * Links each card to the lorebook entry that names it, and says where it stands:
+ * 'ok' (the notes were written against this text, or we cannot tell),
+ * 'stale' (the entry changed after the last note), 'moved' (a character the story
+ * invented has since been put in the lorebook), 'lost' (the entry is gone or off).
+ * Mutates the cards.
+ */
+export function applyLore(registry, lore) {
+    for (const c of registry?.cards ?? []) {
+        delete c.lore; delete c.loreState;
+        let e;
+        for (const n of [c.name, ...(c.aka ?? [])]) {
+            const k = castKey(n);
+            if (lore?.ambiguous.has(k)) continue;
+            const id = lore?.keys.get(k);
+            if (id) { e = lore.entries.get(id); break; }
+        }
+        if (e) {
+            c.lore = { id: e.id, book: e.book, uid: e.uid, title: e.title, hash: e.hash };
+            c.loreState = c.lh ? (c.lh === e.hash ? 'ok' : 'stale') : c.origin === 'new' ? 'moved' : 'ok';
+        } else if (c.lh) c.loreState = 'lost';
+    }
+    return registry;
+}
+
+/**
+ * Important or not, and out of sight long enough to be put away.
+ * Major: the model said so, seen in 3+ memories, or pinned. A minor character
+ * not seen for `archiveAfter` memories is archived: still found by name, but
+ * no longer brought in by the place.
+ */
+export function castStatus(card, nowIdx, archiveAfter = 10) {
+    const major = card.tier === 'major' || card.seen >= 3 || !!card.pinned;
+    const archived = !major && archiveAfter > 0 && nowIdx - (card.lastIdx ?? nowIdx) >= archiveAfter;
+    return { major, archived };
+}
+
+/** Do two place names mean the same place? (same, or one contains the other) */
+export function placeMatch(a, b) {
+    const x = castKey(a), y = castKey(b);
+    if (x.length < 2 || y.length < 2) return false;
+    if (x === y) return true;
+    const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+    return short.length >= 3 && long.includes(short);
+}
+
+/**
+ * Characters the scene brings in without being named: important ones whose
+ * last known place is where the story is now (`where`), or a place named in
+ * `text`. Dead, gone and archived characters are left out.
+ * @returns {Map<string, string>} card id -> the place that brought them in
+ */
+export function sceneCast(registry, { where = '', text = '', nowIdx = 0, archiveAfter = 10 } = {}) {
+    const out = new Map();
+    const low = String(text ?? '').normalize('NFC').toLowerCase();
+    for (const c of registry?.cards ?? []) {
+        if (!c.place || c.gone || c.hidden) continue;
+        const st = castStatus(c, nowIdx, archiveAfter);
+        if (!st.major || st.archived) continue;
+        if (where && placeMatch(c.place, where)) { out.set(c.id, c.place); continue; }
+        const k = castKey(c.place);
+        if (k.length >= 3 && low.includes(k)) out.set(c.id, c.place);
+    }
+    return out;
 }
 
 /**

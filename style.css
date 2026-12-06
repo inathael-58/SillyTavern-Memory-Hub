@@ -325,3 +325,6 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
 .mh_cast .mh_cast_row { font-size: 0.9em; margin: 0.15em 0; overflow-wrap: anywhere; }
 .mh_cast .mh_cast_label { font-weight: bold; opacity: 0.8; margin-right: 0.3em; }
 .mh_cast .mh_cast_aka { font-size: 0.85em; opacity: 0.8; overflow-wrap: anywhere; }
+.mh_castmgr .mh_cast_filter { width: 100%; margin: 0 0 0.4em; }
+.mh_castmgr .mh_list_head .mh_search { flex: 1 1 auto; min-width: 0; }
+.mh_cast .mh_btns { margin-top: 0.3em; }
