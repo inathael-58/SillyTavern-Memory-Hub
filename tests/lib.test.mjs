@@ -1,8 +1,8 @@
 // Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
-import { buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
+import { ageTag, agoText, applyLore, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
 
@@ -586,4 +586,35 @@ test('castSuggestions: near-same names at one place; a new character in a lorebo
     assert.equal(none.length, 0);
     // a different place: not the same person
     assert.equal(castSuggestions({ cards: [reg.cards[0], { ...reg.cards[1], place: 'Osgiliath' }] }).length, 0);
+});
+
+test('parseCastBatch: one block per memory; a cut-off last block is not closed', () => {
+    const r = parseCastBatch(`<cast n="1">
+where: บรี
+cast:
+- เน็ด | role: เจ้าของร้าน | origin: new
+</cast>
+<cast n="2">
+where: none
+cast: none
+</cast>
+<cast n='3'>
+cast:
+- อารากอร์น | aka: สไตรเดอร์ | now: เฝ้า`);
+    assert.equal(r.size, 3);
+    assert.deepEqual(r.get(1), { cast: [{ name: 'เน็ด', role: 'เจ้าของร้าน', origin: 'new' }], where: 'บรี', closed: true });
+    assert.deepEqual(r.get(2), { cast: [], where: '', closed: true });
+    assert.equal(r.get(3).closed, false);
+    // a block the model forgot to close is still closed when another one follows
+    assert.equal(parseCastBatch('<cast n="1">\ncast:\n- A | now: x\n<cast n="2">\ncast: none\n</cast>').get(1).closed, true);
+    assert.equal(parseCastBatch('no blocks here').size, 0);
+});
+
+test('buildCastBackfillPrompt: the cast rule talks about memories, not new messages', () => {
+    const p = buildCastBackfillPrompt({ self: true });
+    assert.doesNotMatch(p, /NEW MESSAGES/);
+    assert.match(p, /where that memory ends/);
+    assert.match(p, /except \{\{user\}\} and \{\{char\}\}/);
+    assert.match(p, /<cast n="1">/);
+    assert.doesNotMatch(buildCastBackfillPrompt({ self: false }), /and \{\{char\}\}/);
 });
