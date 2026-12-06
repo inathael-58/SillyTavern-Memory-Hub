@@ -225,6 +225,32 @@ export function castRule({ self = true } = {}) {
   Someone known only by a description who now gets a name: write the name and put the description in was (e.g. Halden | was: the old man at the gate).`;
 }
 
+/**
+ * The registry built from memories written before it existed: one call reads a
+ * batch of numbered memories and answers a cast block for each.
+ */
+export function buildCastBackfillPrompt({ self = true } = {}) {
+    const rule = castRule({ self }).replaceAll('where NEW MESSAGES end', 'where that memory ends').replaceAll('NEW MESSAGES', 'that memory');
+    return `You are the memory keeper of an ongoing story, and you keep a registry of its characters.
+MEMORIES are summaries of the story so far, numbered, oldest first. For each memory, note the characters in it as of the end of that memory.
+
+Rules:
+- Write in the same language the memories are written in.
+- Use only what the memories say. No guessing.
+${rule}
+- A character in several memories: give their full line the first time, then in later memories only what changed.
+
+Answer in exactly this format and nothing else, one block per memory, in order:
+<cast n="1">
+where: <place, or none>
+cast:
+- Name | field: value | field: value
+</cast>
+<cast n="2">
+...
+</cast>`;
+}
+
 export function buildPrompt(mods, { group = false, cast = null } = {}) {
     const keep = [...BASE_KEEP, ...mods.flatMap(m => m.keep ?? [])];
     const skip = ['flavour text', 'repeated description', ...mods.flatMap(m => m.skip ?? [])];

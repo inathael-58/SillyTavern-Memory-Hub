@@ -28,16 +28,16 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, applyLore, arcBounds, blockKind, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, blockKind, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
-import { allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
+import { buildCastBackfillPrompt, allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
 const MODULE = 'memory_hub';
 /** Source id: the main API, asked the way a chat turn is (preset, card, messages as turns). */
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.4.1'; // keep in sync with manifest.json
+const VERSION = '2.5.0'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -690,8 +690,10 @@ function castKeep(cast, body) {
  * while the budget allows. Their names and aliases also widen memory recall.
  * @param {string[]} recent message texts, oldest first
  */
+/** Memories since a character was last seen before their last memory is brought back when they are named. */
+const REUNION_GAP = 5;
 async function selectCast(st, recent) {
-    const out = { text: '', tokens: 0, sent: [], skipped: [], aliases: [] };
+    const out = { text: '', tokens: 0, sent: [], skipped: [], aliases: [], reunion: [] };
     if (!castOn()) return out;
     await refreshLore();
     const reg = castRegistry(st);
@@ -711,6 +713,10 @@ async function selectCast(st, recent) {
     const named = [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => byId.get(id)).filter(c => c && !c.hidden);
     const lower = all.normalize('NFC').toLowerCase();
     for (const c of named) for (const n of [c.name, ...c.aka]) if (!lower.includes(castKey(n))) out.aliases.push(n);
+    // someone named in the last message and not seen for a while: the memory they were last in helps recall
+    const nowIdx = st.memories.length - 1;
+    out.reunion = named.filter(c => inLast.has(c.id) && c.last && nowIdx - (c.lastIdx ?? nowIdx) >= REUNION_GAP)
+        .slice(0, 1).map(c => ({ memId: c.last, name: c.name }));
     const order = [...pinned, ...named.filter(c => !pin.has(c.id)), ...[...scene.keys()].map(id => byId.get(id)).filter(Boolean).sort((a, b) => b.lastIdx - a.lastIdx)];
     const why = c => (pin.has(c.id) ? 'ปักหมุด' : scene.has(c.id) ? `อยู่ที่ ${scene.get(c.id)}` : inLast.has(c.id) ? 'ถูกพูดถึงในข้อความล่าสุด' : 'ถูกพูดถึงในข้อความก่อนหน้า');
 
@@ -917,7 +923,7 @@ let lastCallPartial = false;
  * once on the same API with twice the limit before moving on, and if every
  * API only gives cut-off answers, the longest one is used (flagged).
  */
-async function callModel(system, user, maxTokens, accept = out => !!String(out ?? '').trim(), complete = () => true, req = null) {
+async function callModel(system, user, maxTokens, accept = out => !!String(out ?? '').trim(), complete = () => true, req = null, { partialNote = null } = {}) {
     const s = settings();
     const order = activeSources();
     const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
@@ -951,7 +957,7 @@ async function callModel(system, user, maxTokens, accept = out => !!String(out ?
     if (partial) {
         lastCallPartial = true;
         lastApi = { ok: true, label: `${sourceLabel(order[0])} (คำตอบไม่ครบ)`, at: Date.now() };
-        toast.warn(`ทุก API ตอบไม่จบ ใช้คำตอบที่ได้ไปก่อน ความจำก้อนนี้จะมีป้าย “ไม่ครบ” — ลองเพิ่ม Response length แล้วกดปุ่มลูกศรวน (สรุปใหม่)\n${errors.join(' · ')}`, { timeOut: 15000 });
+        toast.warn(`ทุก API ตอบไม่จบ ใช้คำตอบที่ได้ไปก่อน ${partialNote ?? 'ความจำก้อนนี้จะมีป้าย “ไม่ครบ” — ลองเพิ่ม Response length แล้วกดปุ่มลูกศรวน (สรุปใหม่)'}\n${errors.join(' · ')}`, { timeOut: 15000 });
         return partial;
     }
     lastApi = { ok: false, label: sourceLabel(order[0]), error: errors.join(' · '), at: Date.now() };
@@ -1357,7 +1363,7 @@ function onMessageReceived(_id, type) {
     const len = ctx().chat.length;
     if (s.mode === 'manual') return warnBacklog(st, len);
     if (len < autoPausedUntil) return;
-    if (!nextChunk(st.lastEnd, len, s.chunkSize, s.keepRaw)) return maybeArcs();
+    if (!nextChunk(st.lastEnd, len, s.chunkSize, s.keepRaw)) { maybeArcs(); maybeCastBackfill(); return; }
     if (s.mode === 'semi') return askToSummarize(st, len);
     runSummaries({ quiet: true });
 }
@@ -1840,7 +1846,7 @@ let arcAsking = false;
  */
 function maybeArcs() {
     const s = settings();
-    if (!s.enabled || !arcsOn() || busy || arcAsking || s.mode === 'manual') return;
+    if (!s.enabled || !arcsOn() || busy || arcAsking || castAsking || s.mode === 'manual') return;
     const st = state();
     if (!st || offReason(st)) return;
     const due = arcBacklog(st);
@@ -1882,6 +1888,152 @@ async function askArcs(due) {
     }
 }
 
+// ---------------------------------------------------------------- cast registry: from older memories
+
+/** Memories read per call when the registry is built from older memories. */
+const CAST_BATCH = 10;
+/** Memories written before the registry existed (no cast notes yet); lorebook imports stay as they are. */
+const castPending = st => (st?.memories ?? []).filter(m => m.source !== 'import' && !m.blocked && !Array.isArray(m.cast) && String(m.text ?? '').trim());
+
+/** One call: cast notes for up to CAST_BATCH older memories. @returns {Promise<number>} memories filled */
+async function castBackfillBatch(batch) {
+    const chatId = ctx().chatId;
+    await refreshLore(true);
+    const textOf = m => `${m.title ? `${m.title}\n` : ''}${String(m.text ?? '').trim()}`;
+    const parts = [];
+    const known = castKnown(batch.map(textOf).join('\n'));
+    if (known) parts.push(known);
+    parts.push(`MEMORIES:\n${batch.map((m, i) => `[${i + 1}] ${m.title ? `${m.title}: ` : ''}${String(m.text ?? '').trim()}`).join('\n\n')}`);
+    const system = ctx().substituteParams(buildCastBackfillPrompt({ self: castSelf() }));
+    const max = Math.max(settings().responseLength, batch.length * 400 + 400);
+    const raw = await callModel(system, ctx().substituteParams(parts.join('\n\n')), max,
+        out => parseCastBatch(out).size > 0,
+        out => { const r = parseCastBatch(out); return r.size >= batch.length && [...r.values()].every(x => x.closed); },
+        null, { partialNote: 'ความจำที่ AI ตอบไม่ทันจะถูกอ่านใหม่ในรอบถัดไป' });
+    if (ctx().chatId !== chatId) return 0;
+    const res = parseCastBatch(raw);
+    const cur = state();
+    let n = 0;
+    batch.forEach((m, i) => {
+        const r = res.get(i + 1);
+        if (!r?.closed) return; // missing or cut off: left for the next run
+        const mem = cur.memories.find(x => x.id === m.id);
+        if (!mem || Array.isArray(mem.cast)) return;
+        mem.cast = castStamp(castKeep(r.cast, textOf(mem)));
+        if (r.where) mem.where = r.where;
+        n++;
+    });
+    saveState();
+    return n;
+}
+
+/** Fills the cast notes of every older memory, CAST_BATCH per call, oldest first. */
+function runCastBackfill({ quiet = false } = {}) {
+    if (!castOn() || !castInPrompt()) {
+        if (!quiet) toast.info(!castOn() ? 'ทะเบียนตัวละครปิดอยู่ เปิดได้ที่ Extensions → Memory Hub → ทะเบียนตัวละคร' : 'ใช้ prompt ที่เขียนเองทั้งหมด จึงสร้างทะเบียนไม่ได้ (ใช้แบบโมดูล)');
+        return Promise.resolve({ filled: 0, failed: false });
+    }
+    if (busy) {
+        queued++; renderTopbar();
+        return busy.then(() => { queued = Math.max(0, queued - 1); return runCastBackfill({ quiet }); });
+    }
+    const st0 = state();
+    if (!st0) return Promise.resolve({ filled: 0, failed: false });
+    cancelRequested = false;
+    const chatId = ctx().chatId;
+    const total = Math.ceil(castPending(st0).length / CAST_BATCH);
+    busy = (async () => {
+        let filled = 0, failed = false, calls = 0;
+        const tried = new Set();
+        let progress = null;
+        job = { kind: 'cast', label: 'สร้างทะเบียนตัวละคร', done: 0, total: Math.max(1, total) };
+        renderTopbar();
+        try {
+            for (let guard = 0; guard < 500; guard++) {
+                if (cancelRequested || ctx().chatId !== chatId) break;
+                const st = state();
+                if (!st) break;
+                const batch = castPending(st).filter(m => !tried.has(m.id)).slice(0, CAST_BATCH);
+                if (!batch.length) break;
+                for (const m of batch) tried.add(m.id);
+                job.total = Math.max(job.total, job.done + 1);
+                job.range = `ความจำ ${batch.length} ก้อน`;
+                renderTopbar();
+                filled += await castBackfillBatch(batch);
+                calls++;
+                job.done++;
+                if (!quiet && !barPanel?.classList.contains('mh_open')) {
+                    if (progress) globalThis.toastr?.clear(progress);
+                    progress = toast.info(`สร้างทะเบียนตัวละคร ${job.done}/${job.total}…`, { timeOut: 0, extendedTimeOut: 0 });
+                }
+                refreshUi();
+            }
+        } catch (e) {
+            if (!e?.chatChanged) {
+                failed = true;
+                console.error(LOG, e);
+                lastJob = { ok: false, text: `สร้างทะเบียนตัวละครไม่สำเร็จ: ${failText(e, 'นี้')}`, at: Date.now() };
+                toast.err(`สร้างทะเบียนตัวละครไม่สำเร็จ (ที่ทำไปแล้วยังอยู่ กดสร้างต่อได้ในหน้าตัวละคร):\n${errText(e)}`, { timeOut: 15000 });
+            }
+        } finally {
+            if (progress) globalThis.toastr?.clear(progress);
+            busy = null;
+            job = null;
+            if (filled && !failed) lastJob = { ok: true, text: `สร้างทะเบียนตัวละครจากความจำ ${filled} ก้อน`, at: Date.now() };
+            refreshUi();
+        }
+        if (calls && !failed && (settings().notify || !quiet)) {
+            const cards = castRegistry(state() ?? { memories: [] })?.cards.length ?? 0;
+            const left = castPending(state() ?? { memories: [] }).length;
+            toast.ok(`สร้างทะเบียนตัวละครจากความจำ ${filled} ก้อนแล้ว · ทะเบียนมี ${cards} ตัว${left ? ` · เหลือ ${left} ก้อนที่ AI ตอบไม่ครบ กดสร้างต่อได้ในหน้าตัวละคร` : ''}`);
+        }
+        return { filled, failed };
+    })();
+    return busy;
+}
+
+let castAsking = false;
+/**
+ * On opening a chat and as the chat goes on: an older chat's memories have no
+ * cast notes. One call's worth in automatic mode is done quietly; more is asked
+ * first (always in semi-auto mode), and "later" asks again 10 memories on.
+ */
+function maybeCastBackfill() {
+    const s = settings();
+    if (!s.enabled || s.mode === 'manual' || busy || castAsking || arcAsking || !castOn() || !castInPrompt()) return;
+    const st = state();
+    if (!st || offReason(st)) return;
+    const n = castPending(st).length;
+    if (!n) return;
+    const calls = Math.ceil(n / CAST_BATCH);
+    if (s.mode === 'auto' && calls <= 1) { runCastBackfill({ quiet: true }); return; }
+    if (st.memories.length < (st.castSnooze ?? 0)) return;
+    askCastBackfill(n, calls);
+}
+
+async function askCastBackfill(n, calls) {
+    castAsking = true;
+    try {
+        const c = ctx();
+        const chatId = c.chatId;
+        const st = state();
+        const box = document.createElement('div');
+        box.className = 'mh_carry';
+        box.innerHTML = `
+          <h3>สร้างทะเบียนตัวละครจากความจำเดิม</h3>
+          <p>มีความจำ <b>${n}</b> ก้อนที่สรุปก่อนมีทะเบียนตัวละคร จึงยังไม่รู้ว่าใครเป็นใคร</p>
+          <p>AI อ่านความจำทีละ ${CAST_BATCH} ก้อน · เรียก API ประมาณ <b>${calls}</b> ครั้ง ระหว่างนี้คุยต่อได้ตามปกติ ความจำไม่ถูกแก้</p>
+          <small>ทะเบียนช่วยให้บอทจำหน้าตา วิธีพูด และความสัมพันธ์ของตัวละครที่ถูกพูดถึงได้ ถ้ายังไม่สร้าง จะถามอีกเมื่อมีความจำเพิ่มอีก ${CAST_BATCH} ก้อน หรือกด "สร้างจากความจำเดิม" ในหน้าตัวละครเมื่อไหร่ก็ได้</small>`;
+        const ok = await c.callGenericPopup(box, c.POPUP_TYPE.CONFIRM, '', { okButton: 'สร้างเลย', cancelButton: 'ไว้ทีหลัง' });
+        if (ctx().chatId !== chatId) return;
+        if (ok) { delete st.castSnooze; saveState(); castAsking = false; await runCastBackfill({}); return; }
+        st.castSnooze = st.memories.length + CAST_BATCH;
+        saveState();
+    } finally {
+        castAsking = false;
+    }
+}
+
 // ---------------------------------------------------------------- per-generation: trim + recall
 
 function clearPrompts() {
@@ -1901,7 +2053,7 @@ function place(key, value, where, depth) {
 const MANY_MEMORIES = 60;
 const effectiveTopK = (s, n) => s.topK + (s.topK > 0 && n > MANY_MEMORIES ? 1 : 0);
 
-async function selectRecall(st, queryText) {
+async function selectRecall(st, queryText, { reunion = [] } = {}) {
     const s = settings();
     const pool = st.memories.filter(m => String(m.text ?? '').trim());
     const why = new Map();
@@ -1919,6 +2071,15 @@ async function selectRecall(st, queryText) {
     const floor = Math.max(1, (all[0]?.score ?? 0) * 0.35);
     const topK = effectiveTopK(s, pool.length);
     let extra = 0;
+    // a character back after a long absence: the memory they were last in takes one of the slots
+    for (const r of reunion) {
+        if (extra >= topK) break;
+        const m = pool.find(x => x.id === r.memId);
+        if (!m || chosen.has(m.id)) continue;
+        chosen.set(m.id, m);
+        why.set(m.id, [`ครั้งล่าสุดที่ ${r.name} ออกฉาก`]);
+        extra++;
+    }
     for (const r of all) {
         if (extra >= topK || r.score < floor) break;
         if (chosen.has(r.memory.id)) continue;
@@ -2060,7 +2221,7 @@ async function intercept(chat, _contextSize, _abort, type) {
 
     // A chunk may be summarizing right now: let it land first, so this prompt
     // already benefits from it. Arcs are not worth the wait.
-    if (busy && job?.kind !== 'arc') await Promise.race([busy, wait(s.timeoutSec * 1000 * Math.max(1, activeSources().length))]);
+    if (busy && job?.kind !== 'arc' && job?.kind !== 'cast') await Promise.race([busy, wait(s.timeoutSec * 1000 * Math.max(1, activeSources().length))]);
 
     const st = state();
     if (!st) return;
@@ -2102,7 +2263,7 @@ async function intercept(chat, _contextSize, _abort, type) {
     if (cast.text) place(KEY_CAST, cast.text, s.recallPosition, s.recallDepth);
     if (cast.aliases.length) query += `\n${cast.aliases.join(' ')}`;
 
-    const { picked, arcs, arcSkipped, why, pinnedTokens, budget } = await selectRecall(st, query);
+    const { picked, arcs, arcSkipped, why, pinnedTokens, budget } = await selectRecall(st, query, { reunion: cast.reunion });
     let recallText = '';
     if (picked.length || arcs.length) {
         recallText = String(s.recallTemplate || '{{memories}}').replaceAll('{{memories}}', recallLines(st, picked, arcs));
@@ -2185,6 +2346,8 @@ async function continueInNewChat() {
         chain: [...(old.chain ?? []), oldId],
         ...(old.off ? { off: true } : {}),
         ...(old.withOther ? { withOther: true, otherAsked: true } : {}),
+        // hand edits to the registry: the memories keep their ids, so they still point right
+        ...(old.castEdits ? { castEdits: old.castEdits } : {}),
         memories: old.memories.map(m => {
             const { overviewAfter: _drop, ...rest } = m;
             return {
@@ -2299,6 +2462,7 @@ function mergeForeign(other, id) {
         };
     }).filter(a => a.members.length && String(a.text ?? '').trim());
     if (arcsIn.length) { st.arcs = [...arcsIn, ...st.arcs]; syncArcs(st); }
+    if (other.castEdits) mergeCastEdits(st, other.castEdits, newId);
     if (!st.overview.trim() && other.overview) { st.overview = other.overview; st.baseOverview = other.overview; }
     st.chain = [...new Set([...(other.chain ?? []), id, ...(st.chain ?? [])])];
     saveState();
@@ -3484,6 +3648,20 @@ function castUnmerge(st, card, i) {
 }
 const castPair = (a, b) => [a, b].sort().join('|');
 
+/** Hand edits from another chat's registry: this chat's own edit of a card wins; memory ids are mapped to the imported copies. */
+function mergeCastEdits(st, from, idMap) {
+    const ce = castEditsOf(st);
+    for (const [id, e] of Object.entries(from?.edits ?? {})) {
+        if (ce.edits[id] || !e) continue;
+        const c = structuredClone(e);
+        // an edit whose memory did not come along holds until a later note
+        for (const f of ['at', 'resetAt']) if (c[f]) { if (idMap.has(c[f])) c[f] = idMap.get(c[f]); else delete c[f]; }
+        ce.edits[id] = c;
+    }
+    for (const [k, v] of Object.entries(from?.merges ?? {})) ce.merges[k] ??= v;
+    ce.notSame = [...new Set([...ce.notSame, ...(from?.notSame ?? [])])];
+}
+
 // ---------------------------------------------------------------- cast registry: lorebook entries
 
 const NEW_CHAT_BOOK = '::new-chat-book';
@@ -3777,7 +3955,7 @@ async function openCast() {
     root.innerHTML = `
       <h3><i class="fa-solid fa-users"></i> ตัวละครในแชทนี้</h3>
       <div class="mh_mgr_status"></div>
-      <div class="mh_btns"><div class="menu_button mh_cast_tolore_all" title="สร้างเอนทรี lorebook ให้ NPC ที่เรื่องนี้สร้างขึ้น เพื่อใช้ในรูทถัดไป"><i class="fa-solid fa-book"></i> ส่ง NPC ไป lorebook</div></div>
+      <div class="mh_btns"><div class="menu_button mh_cast_backfill mh_hidden" title="ให้ AI อ่านความจำที่สรุปก่อนมีทะเบียน แล้วจดว่าใครเป็นใคร (เรียก API ทีละ ${CAST_BATCH} ก้อน)"><i class="fa-solid fa-user-plus"></i> <span>สร้างจากความจำเดิม</span></div><div class="menu_button mh_cast_tolore_all" title="สร้างเอนทรี lorebook ให้ NPC ที่เรื่องนี้สร้างขึ้น เพื่อใช้ในรูทถัดไป"><i class="fa-solid fa-book"></i> ส่ง NPC ไป lorebook</div></div>
       <div class="mh_suggest_box"></div>
       <div class="mh_list_head"><input class="text_pole mh_search" placeholder="ค้นหาชื่อ ชื่อเรียกอื่น บทบาท…"></div>
       <select class="text_pole mh_cast_filter">${CAST_FILTERS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
@@ -3803,13 +3981,16 @@ async function openCast() {
         const nowIdx = st.memories.length - 1;
         const stat = new Map(cards.map(c => [c.id, castStatus(c, nowIdx, settings().castArchive)]));
         const noted = st.memories.filter(m => Array.isArray(m.cast)).length;
-        const older = st.memories.filter(m => m.source === 'auto' && !Array.isArray(m.cast) && String(m.text ?? '').trim()).length;
+        const older = castPending(st).length;
         const archived = cards.filter(c => stat.get(c.id).archived).length;
         const stale = cards.filter(c => c.loreState === 'stale').length;
         const off = !castOn()
             ? `<div class="mh_bad">ทะเบียนตัวละครปิดอยู่${botNoCast() ? ' สำหรับบอทนี้' : ''} (เปิดได้ที่ Extensions → Memory Hub → ทะเบียนตัวละคร)</div>`
             : !castInPrompt() ? '<div class="mh_bad">ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดตัวละครเพิ่ม (ใช้แบบโมดูลเพื่อให้จด)</div>' : '';
         const shared = [...(reg?.ambiguous ?? [])].slice(0, 12);
+        const bf = root.querySelector('.mh_cast_backfill');
+        bf.classList.toggle('mh_hidden', !older || !castOn() || !castInPrompt());
+        bf.querySelector('span').textContent = `สร้างจากความจำเดิม (${older} ก้อน · ~${Math.ceil(older / CAST_BATCH)} ครั้ง)`;
         head.innerHTML = `${cards.length} ตัว${archived ? ` (เก็บเข้ากรุ ${archived})` : ''} · จากความจำ ${noted} ก้อน${older ? ` · ความจำ ${older} ก้อนที่สรุปก่อนมีทะเบียนยังไม่มีข้อมูลตัวละคร` : ''}`
             + (stale ? `<div class="mh_bad">lorebook ถูกแก้หลังจากที่จดไว้ ${stale} ตัว</div>` : '')
             + (lore.chatId === ctx().chatId && lore.books.length ? `<div>เทียบกับ lorebook: ${esc(lore.books.join(', '))}</div>` : '')
@@ -3838,6 +4019,15 @@ async function openCast() {
         const st = cur();
         if (!st) return;
         if (t.closest('.mh_more')) { shown += CAST_PAGE; draw(); return; }
+        if (t.closest('.mh_cast_backfill')) {
+            if (busy) { toast.info('กำลังทำงานอยู่ จะสร้างทะเบียนต่อเมื่อเสร็จ'); }
+            const btn = t.closest('.mh_cast_backfill');
+            btn.classList.add('disabled');
+            try { await runCastBackfill({}); } finally { btn.classList.remove('disabled'); }
+            await refreshLore(true);
+            draw();
+            return;
+        }
         if (t.closest('.mh_cast_tolore_all')) { if (await castManyToLoreDialog(cardsNow(), st.memories.length - 1)) { await refreshLore(true); draw(); } return; }
         const sug = t.closest('.mh_cast_suggest li');
         if (sug) {
@@ -4801,6 +4991,7 @@ jQuery(() => {
             // an old long chat may be offered arcs; let the chat settle first
             const opened = ctx().chatId;
             setTimeout(() => { if (ctx().chatId === opened) maybeArcs(); }, 2500);
+            setTimeout(() => { if (ctx().chatId === opened) maybeCastBackfill(); }, 4000);
             setTimeout(() => { if (ctx().chatId === opened) checkOtherSummary(); }, 1000);
         });
         console.log(LOG, `v${VERSION} loaded`);

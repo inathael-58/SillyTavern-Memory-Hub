@@ -223,6 +223,25 @@ export function takeCast(body) {
 }
 
 /**
+ * The answer to a registry backfill: one <cast n="i"> block per memory.
+ * @returns {Map<number, {cast:object[], where:string, closed:boolean}>} memory number (1-based) -> its notes
+ */
+export function parseCastBatch(raw) {
+    const out = new Map();
+    const re = /<cast\s+n\s*=\s*["']?(\d+)["']?\s*>([\s\S]*?)(<\/cast>|(?=<cast\s)|$)/gi;
+    const text = String(raw ?? '');
+    for (let m; (m = re.exec(text));) {
+        if (!m[0]) { re.lastIndex++; continue; }
+        const n = Number(m[1]);
+        if (!n || out.has(n)) continue;
+        const { cast, where } = takeCast(m[2]);
+        // closed: the block ends before the answer does (a cut answer leaves the last one open)
+        out.set(n, { cast, where, closed: !!m[3] || re.lastIndex < text.length });
+    }
+    return out;
+}
+
+/**
  * The registry: every memory's cast delta, folded in story order.
  * A field written later replaces the earlier one; aliases add up; `was`
  * (and a known alias) joins a line to the card it names; `sync` starts the
