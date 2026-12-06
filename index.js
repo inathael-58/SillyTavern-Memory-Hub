@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.2'; // keep in sync with manifest.json
+const VERSION = '2.5.3'; // keep in sync with manifest.json
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -3157,7 +3157,7 @@ function renderSettings() {
     bindCheck('#mh_topbar', 'topbar');
     bindCheck('#mh_topbar_fb', 'topbarFallback');
     $('#mh_icons').html(ICONS.map(ic => `<div class="mh_iconpick" data-icon="${esc(ic)}" title="${esc(iconLabel(ic))}" tabindex="0">${iconHtml(ic)}</div>`).join(''))
-        .on('click', '.mh_iconpick', function () { s.icon = this.dataset.icon; saveSettings(); applyIcon(); });
+        .on('click', '.mh_iconpick', function () { s.icon = this.dataset.icon; saveSettings(); applyIcon(); announceStatus(); });
     const bindLook = (id, key, num) => $(id).val(String(s[key])).on('change input', function () { s[key] = num ? Number(this.value) || DEFAULTS[key] : this.value; saveSettings(); refreshUi(); });
     bindLook('#mh_bstyle', 'badgeStyle');
     bindLook('#mh_bpos', 'badgePos');
@@ -4724,6 +4724,8 @@ function hubStatus() {
         total: on ? job.total || 1 : 0,
         queued,
         last: lastJob ? { ok: !!lastJob.ok, text: lastJob.text, at: lastJob.at } : null,
+        icon: settings().icon,                       // the icon chosen in the settings, so labels elsewhere match
+        iconHtml: iconHtml(settings().icon),
     };
 }
 
