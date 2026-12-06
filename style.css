@@ -328,3 +328,19 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
 .mh_castmgr .mh_cast_filter { width: 100%; margin: 0 0 0.4em; }
 .mh_castmgr .mh_list_head .mh_search { flex: 1 1 auto; min-width: 0; }
 .mh_cast .mh_btns { margin-top: 0.3em; }
+.mh_cast .mh_cast_actions { display: flex; flex-wrap: wrap; gap: 0.1em; margin: 0.1em 0 0.2em; }
+.mh_cast .mh_cast_actions .mh_icon { min-width: 2em; min-height: 2em; display: inline-flex; align-items: center; justify-content: center; }
+.mh_cast .mh_cast_actions .mh_icon.mh_on { opacity: 1; color: var(--SmartThemeQuoteColor, #e18a24); }
+.mh_cast .mh_cast_edit { display: flex; flex-direction: column; gap: 0.3em; margin: 0.3em 0; }
+.mh_cast .mh_cast_edit_row { display: flex; flex-direction: column; gap: 0.1em; font-size: 0.9em; min-width: 0; }
+.mh_cast .mh_cast_edit_row .text_pole { width: 100%; min-width: 0; margin: 0; }
+.mh_cast .mh_cast_merged { white-space: nowrap; }
+.mh_cast .mh_cast_memlist { margin: 0.3em 0 0; padding-left: 1.2em; font-size: 0.85em; }
+.mh_castmgr .mh_cast_suggest { border: 1px solid var(--SmartThemeQuoteColor, #e18a24); border-radius: 6px; padding: 0.4em 0.6em; margin: 0.4em 0; }
+.mh_castmgr .mh_cast_suggest ul { margin: 0.3em 0 0; padding-left: 1.1em; }
+.mh_castmgr .mh_cast_suggest li { margin-bottom: 0.4em; overflow-wrap: anywhere; }
+.mh_castmgr .mh_cast_suggest .mh_btns { display: flex; flex-wrap: wrap; gap: 0.3em; margin-top: 0.2em; }
+.mh_carry .mh_lore_pick { display: flex; flex-direction: column; gap: 0.2em; max-height: 50vh; overflow-y: auto; margin-top: 0.4em; }
+.mh_carry label { display: block; margin: 0.3em 0; }
+.mh_carry label > .text_pole { width: 100%; box-sizing: border-box; }
+.mh_castmgr .mh_cast_suggest .mh_btns .menu_button { white-space: normal; overflow-wrap: anywhere; text-align: center; }
