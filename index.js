@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.4'; // keep in sync with manifest.json
+const VERSION = '2.5.6'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -5048,13 +5048,22 @@ async function checkForNewVersion(force = false) {
     showRemoteVersion();
     if (remoteVersion && newerVersion(remoteVersion, VERSION) && !versionToastShown) {
         versionToastShown = true;
+        // Already refetched every file for this version and still behind: the files themselves
+        // disagree (the code's VERSION was not bumped), not the cache. Reloading again would loop.
+        if (sessionGet(RELOADED_KEY) === remoteVersion) {
+            console.warn(LOG, `manifest says v${remoteVersion} but the loaded code says v${VERSION}, even after a fresh reload`);
+            return remoteVersion;
+        }
         globalThis.toastr?.info(`ติดตั้ง v${esc(remoteVersion)} ไว้แล้ว แต่หน้านี้ยังรัน v${VERSION} อยู่<br>แตะที่นี่เพื่อโหลดเวอร์ชันใหม่`, 'Memory Hub', {
             timeOut: 0, extendedTimeOut: 0, closeButton: true, escapeHtml: false, onclick: () => reloadWithFreshFiles(),
         });
     }
     return remoteVersion;
 }
+const RELOADED_KEY = 'memoryHub.reloadedFor';
+const sessionGet = k => { try { return sessionStorage.getItem(k); } catch { return null; } };
 async function reloadWithFreshFiles() {
+    try { if (remoteVersion) sessionStorage.setItem(RELOADED_KEY, remoteVersion); } catch { /* private mode */ }
     try {
         globalThis.toastr?.info('กำลังดึงไฟล์ใหม่…', 'Memory Hub', { timeOut: 2000 });
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
