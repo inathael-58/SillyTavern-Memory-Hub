@@ -1,4 +1,4 @@
-// Run: node --test tests/
+// Run: node --test tests/*.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
