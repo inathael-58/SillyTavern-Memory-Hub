@@ -28,7 +28,7 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, applyLore, arcBounds, blockKind, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, blockKind, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
 import { buildCastBackfillPrompt, allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
@@ -2416,6 +2416,9 @@ async function continueInNewChat() {
             extra: {},
         };
         delete msg.swipe_info;
+        // the bot's per-message state (Tavern Helper / MVU) travels with the text; the greeting's would be stale
+        const vars = carriedVariables(lastBot);
+        if (vars) msg.variables = vars; else delete msg.variables;
         if (lastBot.original_avatar) msg.original_avatar = lastBot.original_avatar;
         if (lastBot.force_avatar) msg.force_avatar = lastBot.force_avatar;
         n.chat.splice(0, n.chat.length, msg);

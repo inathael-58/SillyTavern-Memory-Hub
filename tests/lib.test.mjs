@@ -1,7 +1,7 @@
 // Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
 import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
@@ -628,4 +628,22 @@ test('the player character\'s other names go into the cast rule', () => {
     const p = buildCastBackfillPrompt({ self: true, userAka: ['รุ่ยเฟย'] });
     assert.match(p, /except \{\{user\}\} \(the player's character, also called รุ่ยเฟย\) and \{\{char\}\}/);
     assert.match(buildPrompt([], { cast: { self: false, userAka: ['A', 'B'] } }), /also called A, B\)\./);
+});
+
+// ---------------------------------------------------------------- continue in new chat: message variables
+
+test('continue in new chat carries the shown swipe\'s message variables', () => {
+    const last = { mes: 'b', swipe_id: 1, variables: [{ nb: { s: 1 } }, { nb: { s: 2 }, stat_data: { gold: 5 } }] };
+    const v = carriedVariables(last);
+    assert.deepEqual(v, [{ nb: { s: 2 }, stat_data: { gold: 5 } }]);
+    v[0].nb.s = 9;
+    assert.equal(last.variables[1].nb.s, 2, 'a copy, not the old chat\'s object');
+    assert.deepEqual(carriedVariables({ mes: 'a', variables: [{ x: 1 }] }), [{ x: 1 }], 'no swipe_id means swipe 0');
+    assert.deepEqual(carriedVariables({ mes: 'a', variables: { x: 1 } }), [{ x: 1 }], 'a single object is one swipe');
+});
+
+test('continue in new chat carries nothing when the message has no variables', () => {
+    assert.equal(carriedVariables({ mes: 'a' }), undefined);
+    assert.equal(carriedVariables({ mes: 'a', swipe_id: 2, variables: [{}] }), undefined, 'swipe without an entry');
+    assert.equal(carriedVariables(null), undefined);
 });

@@ -966,3 +966,17 @@ export function savedBlocks(chat, lastEnd, gaps = [], size = 50) {
     }
     return out;
 }
+
+/**
+ * The message variables to put on the first message of a "continue in new chat" chat.
+ * Tavern Helper (and MVU on top of it) keeps a bot's state per message, one object per swipe, in
+ * `message.variables`. Carry the shown swipe's object as the new message's only swipe, so the bot's
+ * state goes along with its text. Returns undefined when the message has none: the caller then drops
+ * the greeting's own variables, which no longer match the replaced text.
+ */
+export function carriedVariables(message) {
+    const all = message?.variables;
+    if (all == null || typeof all !== 'object') return undefined;
+    const shown = Array.isArray(all) ? all[message.swipe_id ?? 0] : all;
+    return shown && typeof shown === 'object' ? [structuredClone(shown)] : undefined;
+}
