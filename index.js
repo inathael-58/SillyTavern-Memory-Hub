@@ -28,7 +28,7 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, applyLore, arcBounds, blockKind, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, savedBlocks, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, blockKind, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
 import { buildCastBackfillPrompt, allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.6'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.5.7'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -949,7 +949,11 @@ const OUT_OF_TOKENS = /MAX_TOKENS|output_truncated|finish_reason["':\s]*length|m
 async function callModel(system, user, maxTokens, accept = out => !!String(out ?? '').trim(), complete = () => true, req = null, { partialNote = null } = {}) {
     const s = settings();
     const order = activeSources();
-    const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+    const messages = [
+        { role: 'system', content: stripLoneSurrogates(system) },
+        { role: 'user', content: stripLoneSurrogates(user) },
+    ];
+    const cleanReq = req?.context ? { ...req, context: stripLoneSurrogates(req.context) } : req;
     const errors = [];
     let partial = null;
     lastCallPartial = false;
@@ -961,7 +965,7 @@ async function callModel(system, user, maxTokens, accept = out => !!String(out ?
             try {
                 let out;
                 try {
-                    out = await callOne(src, messages, limit, s.timeoutSec * 1000, req);
+                    out = await callOne(src, messages, limit, s.timeoutSec * 1000, cleanReq);
                 } catch (e) {
                     // a thinking model that spent the whole limit on reasoning: once more with twice the limit
                     if (round === 0 && OUT_OF_TOKENS.test(errText(e))) { limit = Math.min(16000, limit * 2); console.warn(LOG, `no room left to answer, retrying with ${limit} tokens`); continue; }
@@ -2079,9 +2083,10 @@ function clearPrompts() {
 }
 
 function place(key, value, where, depth) {
+    const clean = stripLoneSurrogates(value);
     // 0 = IN_PROMPT (after the story string), 1 = IN_CHAT at depth
-    if (where === 'chat') ctx().setExtensionPrompt(key, value, 1, depth, false, 0);
-    else ctx().setExtensionPrompt(key, value, 0, 0, false, 0);
+    if (where === 'chat') ctx().setExtensionPrompt(key, clean, 1, depth, false, 0);
+    else ctx().setExtensionPrompt(key, clean, 0, 0, false, 0);
 }
 
 /** Recalled memories past this many get one more slot: more memories compete for the same few. */
@@ -2521,7 +2526,7 @@ async function importFromBook(name, skipOff) {
         const text = cleanText(x.content);
         if (!text || seen.has(text)) continue;
         seen.add(text);
-        const title = String(x.comment || (x.key ?? []).join(', ') || `#${x.uid}`).replace(/\s+/g, ' ').trim().slice(0, 120);
+        const title = safeSlice(stripLoneSurrogates(x.comment || (x.key ?? []).join(', ') || `#${x.uid}`).replace(/\s+/g, ' ').trim(), 120);
         incoming.push({ id: uid(), start: -1, end: -1, title, keys: cleanKeys((x.key ?? []).map(String), names), text, pinned: !!x.constant, source: 'import', ts: Date.now() + n });
         n++;
     }
@@ -2657,7 +2662,7 @@ function download(name, text, type) {
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
-const fileSafe = s => String(s ?? '').replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'chat';
+const fileSafe = s => safeSlice(stripLoneSurrogates(s).replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim(), 80) || 'chat';
 
 /**
  * Everything needed to judge the summary prompt: the memories with how many

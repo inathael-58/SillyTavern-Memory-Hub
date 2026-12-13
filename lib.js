@@ -63,11 +63,30 @@ export function tokenize(text) {
 }
 
 /**
+ * Drops unpaired UTF-16 surrogates, which JSON.stringify turns into bare \ud8xx
+ * escapes that strict UTF-8 JSON parsers (like Rust's serde_json in TauriTavern)
+ * reject with "unexpected end of hex escape". Valid surrogate pairs stay intact.
+ */
+export function stripLoneSurrogates(text) {
+    return String(text ?? '').replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, m => (m.length === 2 ? m : ''));
+}
+
+/** Slices to at most `maxChars` UTF-16 code units without splitting a surrogate pair. */
+export function safeSlice(text, maxChars) {
+    const s = String(text ?? '');
+    if (!(maxChars > 0) || s.length <= maxChars) return s;
+    let end = maxChars;
+    const c = s.charCodeAt(end - 1);
+    if (c >= 0xD800 && c <= 0xDBFF) end--;
+    return s.slice(0, end);
+}
+
+/**
  * Removes markup that costs tokens but carries no story: <style>/<script>
  * blocks, HTML comments, tags, and runs of whitespace.
  */
 export function cleanText(text, maxChars = 0) {
-    let s = String(text ?? '')
+    let s = stripLoneSurrogates(text)
         .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/<br\s*\/?>/gi, '\n')
@@ -82,7 +101,7 @@ export function cleanText(text, maxChars = 0) {
         .replace(/[ \t\f\v]+/g, ' ')
         .replace(/ *\n[ \n]*/g, '\n')
         .trim();
-    if (maxChars > 0 && s.length > maxChars) s = s.slice(0, maxChars).trimEnd() + ' …';
+    if (maxChars > 0 && s.length > maxChars) s = safeSlice(s, maxChars).trimEnd() + ' …';
     return s;
 }
 
@@ -92,7 +111,7 @@ export function cleanText(text, maxChars = 0) {
  * @returns {{title:string, keys:string[], text:string, overview:string}}
  */
 export function parseSummary(raw) {
-    let txt = String(raw ?? '')
+    let txt = stripLoneSurrogates(raw)
         .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
         .replace(/```[a-z]*\n?/gi, '')
         .trim();
@@ -127,7 +146,7 @@ export function parseSummary(raw) {
     body = body.replace(/^\s*(?:summary|สรุป)\s*[:：]\s*/im, '').trim();
     if (facts) body = `- ${facts}\n${body}`.trim();
 
-    return { title: title.slice(0, 120), keys: [...new Set(keys)].slice(0, 12), text: body, overview, cast: castPart.cast, where: castPart.where };
+    return { title: safeSlice(title, 120), keys: [...new Set(keys)].slice(0, 12), text: body, overview, cast: castPart.cast, where: castPart.where };
 }
 
 // ---------------------------------------------------------------- cast registry (ทะเบียนตัวละคร)
@@ -175,7 +194,7 @@ export function parseCastLine(line) {
         const m = /^([^:：]{1,24})[:：]\s*(.*)$/.exec(p);
         const f = m ? CAST_FIELD[m[1].trim().toLowerCase()] : null;
         if (!f) { if (i === 0) d.name = p; return; }
-        const v = m[2].trim().slice(0, 240);
+        const v = safeSlice(m[2].trim(), 240);
         if (!v || EMPTY_VALUE.test(v)) return;
         if (f === 'aka') d.aka = [...new Set([...(d.aka ?? []), ...v.split(/[,，、;/]/).map(x => x.trim()).filter(x => x && !EMPTY_VALUE.test(x))])];
         else if (f === 'origin') { if (/new|invent|สร้าง|ใหม่|original/i.test(v)) d.origin = 'new'; else if (/canon|source|ต้นฉบับ|lore/i.test(v)) d.origin = 'canon'; }
@@ -204,7 +223,7 @@ export function takeCast(body) {
     let inCast = false;
     for (const line of lines) {
         const w = WHERE_HEAD.exec(line);
-        if (w) { inCast = false; const v = w[1].trim(); if (v && !EMPTY_VALUE.test(v)) where = v.slice(0, 120); continue; }
+        if (w) { inCast = false; const v = w[1].trim(); if (v && !EMPTY_VALUE.test(v)) where = safeSlice(v, 120); continue; }
         const c = CAST_HEAD.exec(line);
         if (c) {
             const v = c[1].trim();

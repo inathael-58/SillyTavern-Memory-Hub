@@ -1,7 +1,7 @@
 // Run: node --test tests/*.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, sceneCast, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
 import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
@@ -647,3 +647,49 @@ test('continue in new chat carries nothing when the message has no variables', (
     assert.equal(carriedVariables({ mes: 'a', swipe_id: 2, variables: [{}] }), undefined, 'swipe without an entry');
     assert.equal(carriedVariables(null), undefined);
 });
+
+// ---------------------------------------------------------------- UTF-16 surrogates (serde_json safety)
+
+test('stripLoneSurrogates drops unpaired halves and keeps valid emoji pairs', () => {
+    assert.equal(stripLoneSurrogates('abc\uD83Ddef'), 'abcdef');
+    assert.equal(stripLoneSurrogates('abc\uDE00def'), 'abcdef');
+    assert.equal(stripLoneSurrogates('abc\uDE00\uD83Ddef'), 'abcdef');
+    assert.equal(stripLoneSurrogates('abc\uD83D\uD83D\uDE00'), 'abc😀');
+    assert.equal(stripLoneSurrogates('สวัสดี 🥀🔥👨‍👩‍👧‍👦'), 'สวัสดี 🥀🔥👨‍👩‍👧‍👦');
+    assert.equal(stripLoneSurrogates('a\uD83D …').isWellFormed(), true);
+    assert.doesNotMatch(JSON.stringify(stripLoneSurrogates('a\uD83D …')), /\\ud[89a-f][0-9a-f]{2}/i);
+});
+
+test('safeSlice never splits a surrogate pair', () => {
+    // 'abc' (3) + '😀' (2: high at index 3, low at index 4) + 'def'
+    assert.equal(safeSlice('abc😀def', 4), 'abc');
+    assert.equal(safeSlice('abc😀def', 5), 'abc😀');
+    assert.equal(safeSlice('abc😀def', 3), 'abc');
+    assert.equal(safeSlice('😀abc', 1), '');
+    assert.equal(safeSlice('สวัสดี', 3), 'สวั');
+});
+
+test('cleanText truncation on an emoji boundary stays well-formed JSON', () => {
+    const msg = 'ก'.repeat(2999) + '🥀' + 'ข'.repeat(100);
+    const out = cleanText(msg, 3000);
+    assert.equal(out.isWellFormed(), true);
+    assert.equal(out, 'ก'.repeat(2999) + ' …');
+    assert.doesNotMatch(JSON.stringify(out), /\\ud[89a-f][0-9a-f]{2}/i);
+
+    const dirty = cleanText('ก่อน\uD83Dหลัง\uDC00จบ', 0);
+    assert.equal(dirty, 'ก่อนหลังจบ');
+    assert.equal(dirty.isWellFormed(), true);
+});
+
+test('parseSummary, parseCastLine and takeCast keep truncated fields well-formed', () => {
+    const p = parseSummary(`<memory>\ntitle: ${'ก'.repeat(119)}🔥ต่อ\nwhere: ${'ข'.repeat(119)}🌙ต่อ\ncast:\n- คาริ | look: ${'ค'.repeat(239)}💫ต่อ\nsummary:\n- บทสรุป\uD83D\n</memory>`);
+    assert.equal(p.title.isWellFormed(), true);
+    assert.equal(p.where.isWellFormed(), true);
+    assert.equal(p.cast[0].look.isWellFormed(), true);
+    assert.equal(p.text.isWellFormed(), true);
+    assert.equal(p.title, 'ก'.repeat(119));
+    assert.equal(p.where, 'ข'.repeat(119));
+    assert.equal(p.cast[0].look, 'ค'.repeat(239));
+    assert.equal(p.text, '- บทสรุป');
+});
+
