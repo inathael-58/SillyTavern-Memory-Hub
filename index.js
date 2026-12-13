@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.7'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.5.8'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -1823,6 +1823,8 @@ function runArcs({ force = false, quiet = false } = {}) {
                     const a = st.arcs.find(x => x.id === step.arcId);
                     job.label = 'สร้างภาคใหม่';
                     job.range = a?.title ?? '';
+                    job.targetId = a?.id ?? null;
+                    job.targetKind = a ? 'arc' : null;
                     renderTopbar();
                     res = await makeArc({ ids: a.members, min: a.members.length, max: a.members.length, tail: false, rest: [] }, { arcId: a.id });
                     rebuilt++;
@@ -1835,6 +1837,8 @@ function runArcs({ force = false, quiet = false } = {}) {
                     step.anchor = step.tail && waiting - step.min < trigger;
                     job.label = 'รวมเป็นภาค';
                     job.range = `ความจำ ${step.ids.length} ก้อน`;
+                    job.targetId = null;
+                    job.targetKind = null;
                     renderTopbar();
                     res = await makeArc(step);
                     made++;
@@ -1848,7 +1852,7 @@ function runArcs({ force = false, quiet = false } = {}) {
                 refreshUi();
             }
             if (tailMade && !anchored && settings().overviewEnabled && !cancelRequested && ctx().chatId === chatId) {
-                job.label = 'เขียนเรื่องย่อใหม่จากภาค'; job.range = ''; renderTopbar();
+                job.label = 'เขียนเรื่องย่อใหม่จากภาค'; job.range = ''; job.targetId = null; job.targetKind = null; renderTopbar();
                 await anchorOverview();
             }
         } catch (e) {
@@ -4196,11 +4200,45 @@ function renderManagerHeader() {
     el.querySelector('.mh_cancel')?.addEventListener('click', e => { e.preventDefault(); cancelRequested = true; toast.info('จะหยุดหลังก้อนนี้เสร็จ'); });
 }
 
+/** Inline progress strip shown inside the memory or arc card currently being rewritten. */
+function cardBusyHtml() {
+    if (!busy || !job) return '';
+    const api = job.api ? ` <span class="mh_tp_dim">(${esc(job.api)}${job.attempts > 1 ? ` · ${job.attempt}/${job.attempts}` : ''})</span>` : '';
+    return `<i class="fa-solid fa-spinner mh_spin"></i><span>กำลัง${esc(job.label)}…${api}</span>`;
+}
+
+/** Updates the working state on cards inside the open manager popup without rebuilding the list. */
+function renderManagerBusy() {
+    if (!managerEl?.isConnected) return;
+    const tid = busy && job?.targetId ? job.targetId : null;
+    const tkind = tid ? job.targetKind : null;
+    const html = tid ? cardBusyHtml() : '';
+    for (const card of managerEl.querySelectorAll('.mh_card')) {
+        const isArc = card.classList.contains('mh_arc');
+        const active = !!tid && (isArc ? (tkind === 'arc' && card.dataset.arc === tid) : (tkind === 'memory' && card.dataset.id === tid));
+        card.classList.toggle('mh_working', active);
+        const icon = card.querySelector(isArc ? ':scope > .mh_card_head > .mh_arc_re' : ':scope > .mh_card_head > .mh_resum');
+        if (icon) icon.classList.toggle('mh_spin', active);
+        let strip = card.querySelector(':scope > .mh_card_busy');
+        if (active) {
+            if (!strip) {
+                strip = document.createElement('div');
+                strip.className = 'mh_card_busy';
+                card.querySelector(':scope > .mh_card_head')?.after(strip);
+            }
+            strip.innerHTML = html;
+        } else if (strip) {
+            strip.remove();
+        }
+    }
+}
+
 function memoryCard(m, recalled) {
     const range = m.end >= 0 ? `#${m.start}–#${m.end}`
         : m.source === 'carry' ? `จากแชทก่อน${m.origin ? ` #${m.origin.start}–#${m.origin.end}` : ''}`
             : m.source === 'import' ? `นำเข้า${m.optimized ? ' ✓' : ''}` : 'เพิ่มเอง';
-    return `<div class="mh_card${m.pinned ? ' mh_pinned' : ''}${recalled ? ' mh_recalled' : ''}" data-id="${esc(m.id)}">
+    const working = !!(busy && job?.targetKind === 'memory' && job.targetId === m.id);
+    return `<div class="mh_card${m.pinned ? ' mh_pinned' : ''}${recalled ? ' mh_recalled' : ''}${working ? ' mh_working' : ''}" data-id="${esc(m.id)}">
       <div class="mh_card_head">
         <input class="text_pole mh_title" value="${esc(m.title)}" placeholder="ชื่อ">
         <span class="mh_range" title="${esc(m.origin?.chat ?? '')}">${esc(range)}</span>
@@ -4208,9 +4246,10 @@ function memoryCard(m, recalled) {
         ${m.gentle ? '<span class="mh_trunc mh_soft" title="ช่วงนี้ติดตัวกรองเนื้อหา จึงเขียนฉากแรง/เลิฟซีนแบบไม่ลงรายละเอียด แก้เพิ่มเองได้ในช่องด้านล่าง"><i class="fa-solid fa-dove"></i> แบบเบา</span>' : ''}
         ${m.truncated ? '<span class="mh_trunc" title="คำตอบของโมเดลถูกตัดกลางคัน ความจำนี้อาจไม่ครบ — เพิ่ม Response length แล้วกดปุ่มลูกศรวน (สรุปใหม่)"><i class="fa-solid fa-triangle-exclamation"></i> ไม่ครบ</span>' : ''}
         <i class="fa-solid fa-thumbtack mh_icon mh_pin" title="ปักหมุด: ใส่ใน prompt ทุกครั้ง"></i>
-        ${m.end >= 0 && m.source === 'auto' ? '<i class="fa-solid fa-rotate mh_icon mh_resum" title="สรุปช่วงนี้ใหม่ (เช่น หลังแก้ข้อความ)"></i>' : ''}
+        ${m.end >= 0 && m.source === 'auto' ? `<i class="fa-solid fa-rotate mh_icon mh_resum${working ? ' mh_spin' : ''}" title="สรุปช่วงนี้ใหม่ (เช่น หลังแก้ข้อความ)"></i>` : ''}
         <i class="fa-solid fa-trash mh_icon mh_del" title="ลบ"></i>
       </div>
+      ${working ? `<div class="mh_card_busy">${cardBusyHtml()}</div>` : ''}
       <textarea class="text_pole mh_keys" rows="1" placeholder="คีย์ (คั่นด้วย , หรือขึ้นบรรทัดใหม่)">${esc((m.keys ?? []).join(', '))}</textarea>
       <textarea class="text_pole mh_text" rows="4">${esc(m.text)}</textarea>
       ${recalled ? '<small class="mh_tag">ถูกใส่ใน prompt ล่าสุด</small>' : ''}
@@ -4246,15 +4285,17 @@ function arcCard(st, a, recalled, byId) {
         self ? 'ภาคนี้ (สรุปทั้งภาค)' : '',
         inside ? `ความจำข้างใน ${inside} ก้อน${open ? '' : ' (กด "ดูความจำในภาคนี้" เพื่อดูว่าก้อนไหน)'}` : '',
     ].filter(Boolean).join(' + ');
-    return `<div class="mh_card mh_arc${a.pinned ? ' mh_pinned' : ''}${self ? ' mh_recalled' : inside ? ' mh_recalled_in' : ''}" data-arc="${esc(a.id)}">
+    const working = !!(busy && job?.targetKind === 'arc' && job.targetId === a.id);
+    return `<div class="mh_card mh_arc${a.pinned ? ' mh_pinned' : ''}${self ? ' mh_recalled' : inside ? ' mh_recalled_in' : ''}${working ? ' mh_working' : ''}" data-arc="${esc(a.id)}">
       <div class="mh_card_head">
         <span class="mh_arc_no">ภาค ${i + 1}</span>
         <input class="text_pole mh_title" value="${esc(a.title)}" placeholder="ชื่อภาค">
         <i class="fa-solid fa-thumbtack mh_icon mh_pin" title="ปักหมุด: ใส่ใน prompt ทุกครั้ง"></i>
-        <i class="fa-solid fa-rotate mh_icon mh_arc_re" title="สร้างภาคนี้ใหม่จากความจำข้างใน"></i>
+        <i class="fa-solid fa-rotate mh_icon mh_arc_re${working ? ' mh_spin' : ''}" title="สร้างภาคนี้ใหม่จากความจำข้างใน"></i>
         ${a.members.length > 1 ? '<i class="fa-solid fa-scissors mh_icon mh_arc_split" title="แยกเป็นสองภาค"></i>' : ''}
         ${last ? '<i class="fa-solid fa-trash mh_icon mh_arc_del" title="ยุบภาคนี้ (ความจำข้างในยังอยู่ครบ)"></i>' : '<i class="fa-solid fa-object-group mh_icon mh_arc_merge" title="รวมกับภาคถัดไป"></i>'}
       </div>
+      ${working ? `<div class="mh_card_busy">${cardBusyHtml()}</div>` : ''}
       <div class="mh_arc_meta">${a.members.length} ก้อน · ${esc(where)}${cut ? ` · ${cut}` : ''}
         ${a.stale ? ' <span class="mh_trunc" title="ความจำข้างในถูกลบ เพิ่ม หรือสรุปใหม่ ภาคนี้จะถูกเขียนใหม่รอบถัดไป หรือกดปุ่มลูกศรวน (สรุปใหม่)"><i class="fa-solid fa-hourglass-half"></i> รอสร้างใหม่</span>' : ''}
         ${a.edited ? ' <span class="mh_trunc mh_soft mh_edited" title="มีความจำข้างในที่ถูกแก้เอง ภาคยังเป็นข้อความเดิม กดปุ่มลูกศรวน (สรุปใหม่)เพื่อเขียนภาคใหม่ หรือแก้ข้อความภาคเอง">✎ ความจำข้างในถูกแก้</span>' : ''}
@@ -4497,10 +4538,10 @@ async function openManager() {
             setTimeout(maybeArcs, 0);
         } else if (t.classList.contains('mh_resum')) {
             if (guardBusy()) return;
-            t.classList.add('fa-spin');
             try {
-                job = { kind: 'range', label: 'สรุปช่วงนี้ใหม่', done: 0, total: 1, range: `#${m.start}–#${m.end}` };
+                job = { kind: 'range', label: 'สรุปช่วงนี้ใหม่', done: 0, total: 1, range: `#${m.start}–#${m.end}`, targetId: m.id, targetKind: 'memory' };
                 busy = summarizeRange(m.start, m.end, { replaceId: m.id, updateOverview: false });
+                renderTopbar();
                 await busy;
                 const a = markArcStale(state(), m.id);
                 if (a) saveState();
@@ -4751,6 +4792,7 @@ function renderTopbar() {
     try { announceStatus(); } catch (err) { console.warn(LOG, 'status', err); }
     renderWand();
     renderHubPopup();
+    if (managerEl?.isConnected) { renderManagerHeader(); renderManagerBusy(); }
     if (!ensureTopbar()) return;
     const s = settings();
     const st = state();
