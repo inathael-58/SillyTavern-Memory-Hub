@@ -137,11 +137,19 @@ export function parseSummary(raw) {
     }
     // "facts:" carries who-is-who and agreements; it becomes the first bullet
     let facts = '';
-    const f = /^\s*(?:facts?|ข้อเท็จจริง)\s*[:：]\s*(.+)$/im.exec(body);
+    const f = /^\s*(?:facts?|ข้อเท็จจริง)\s*[:：][ \t]*(.*)$/im.exec(body);
     if (f) {
-        body = body.replace(f[0], '');
-        const v = f[1].trim();
-        if (!/^(?:none|n\/a|ไม่มี|-|—|\(none\)|<.*>)\.?$/i.test(v)) facts = v;
+        let span = f[0];
+        let v = f[1].trim();
+        if (!v) {
+            const next = /^\r?\n[ \t]*([^\r\n]+)/.exec(body.slice(f.index + f[0].length));
+            if (next && !OTHER_HEAD.test(next[1])) {
+                span += next[0];
+                v = next[1].replace(/^\s*[-*•]\s*/, '').trim();
+            }
+        }
+        body = body.replace(span, '');
+        if (v && !isEmptyValue(v) && !/^<.*>$/.test(v)) facts = v;
     }
     body = body.replace(/^\s*(?:summary|สรุป)\s*[:：]\s*/im, '').trim();
     if (facts) body = `- ${facts}\n${body}`.trim();
@@ -181,6 +189,7 @@ const CAST_FIELD = {
 };
 const CAST_TEXT = ['role', 'look', 'voice', 'place', 'now', 'ties'];
 const EMPTY_VALUE = /^[(\[]?(?:none|n\/a|-|—|\?|ไม่มี|unknown|not (?:mentioned|specified|stated|given|described)|unspecified|unclear|ไม่ทราบ(?:แน่ชัด)?|ยังไม่ทราบ|ไม่ระบุ|ไม่ได้ระบุ|ยังไม่ระบุ|ไม่ปรากฏ|ไม่ชัดเจน|same|unchanged|ไม่เปลี่ยน(?:แปลง)?)[)\]]?\.?$/i;
+const isEmptyValue = s => EMPTY_VALUE.test(String(s ?? '').replace(/^[\s"'“”*_`]+|[\s"'“”*_`]+$/g, ''));
 const CAST_HEAD = /^\s*(?:cast|characters|ตัวละคร)\s*[:：]\s*(.*)$/i;
 const WHERE_HEAD = /^\s*(?:where|scene|สถานที่)\s*[:：]\s*(.*)$/i;
 const OTHER_HEAD = /^\s*(?:title|ชื่อ|keys?|keywords?|คีย์|facts?|ข้อเท็จจริง|summary|สรุป|where|scene|สถานที่|cast|characters|ตัวละคร)\s*[:：]/i;
@@ -195,8 +204,8 @@ export function parseCastLine(line) {
         const f = m ? CAST_FIELD[m[1].trim().toLowerCase()] : null;
         if (!f) { if (i === 0) d.name = p; return; }
         const v = safeSlice(m[2].trim(), 240);
-        if (!v || EMPTY_VALUE.test(v)) return;
-        if (f === 'aka') d.aka = [...new Set([...(d.aka ?? []), ...v.split(/[,，、;/]/).map(x => x.trim()).filter(x => x && !EMPTY_VALUE.test(x))])];
+        if (!v || isEmptyValue(v)) return;
+        if (f === 'aka') d.aka = [...new Set([...(d.aka ?? []), ...v.split(/[,，、;/]/).map(x => x.trim()).filter(x => x && !isEmptyValue(x))])];
         else if (f === 'origin') { if (/new|invent|สร้าง|ใหม่|original/i.test(v)) d.origin = 'new'; else if (/canon|source|ต้นฉบับ|lore/i.test(v)) d.origin = 'canon'; }
         else if (f === 'tier') { if (/major|main|important|สำคัญ|หลัก/i.test(v)) d.tier = 'major'; else if (/minor|extra|passer|ประกอบ|รอง/i.test(v)) d.tier = 'minor'; }
         else if (f === 'gone') { if (/dead|died|killed|ตาย|เสียชีวิต/i.test(v)) d.gone = 'dead'; else if (/left|gone|away|ออก|จาก/i.test(v)) d.gone = 'left'; else if (/^(?:no|back|alive|returned|กลับ)/i.test(v)) d.gone = ''; }
@@ -204,7 +213,7 @@ export function parseCastLine(line) {
         else d[f] = v;
     });
     d.name = String(d.name ?? '').replace(/^[\s"'“”*_]+|[\s"'“”*_]+$/g, '').trim();
-    if (!d.name || d.name.length > 60 || EMPTY_VALUE.test(d.name)) return null;
+    if (!d.name || d.name.length > 60 || isEmptyValue(d.name)) return null;
     if (d.was && castKey(d.was) === castKey(d.name)) delete d.was;
     return d;
 }
@@ -223,17 +232,19 @@ export function takeCast(body) {
     let inCast = false;
     for (const line of lines) {
         const w = WHERE_HEAD.exec(line);
-        if (w) { inCast = false; const v = w[1].trim(); if (v && !EMPTY_VALUE.test(v)) where = safeSlice(v, 120); continue; }
+        if (w) { inCast = false; const v = w[1].trim(); if (v && !isEmptyValue(v)) where = safeSlice(v, 120); continue; }
         const c = CAST_HEAD.exec(line);
         if (c) {
             const v = c[1].trim();
-            inCast = !EMPTY_VALUE.test(v); // "cast: none" opens no block
+            inCast = !isEmptyValue(v); // "cast: none" opens no block
             if (v && inCast) { const d = parseCastLine(v); if (d) cast.push(d); }
             continue;
         }
         if (inCast) {
-            if (!line.trim()) continue;
+            const t = line.trim();
+            if (!t) continue;
             if (/^\s*(?:[-*•]|\d+[.)])\s+/.test(line) && !OTHER_HEAD.test(line)) { const d = parseCastLine(line); if (d) cast.push(d); continue; }
+            if (isEmptyValue(t)) { inCast = false; continue; } // "cast:\nnone" (no bullet)
             inCast = false;
         }
         keep.push(line);

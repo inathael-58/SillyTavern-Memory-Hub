@@ -693,3 +693,32 @@ test('parseSummary, parseCastLine and takeCast keep truncated fields well-formed
     assert.equal(p.text, '- บทสรุป');
 });
 
+test('parseSummary and takeCast drop bare "none" on the line after cast: or facts:', () => {
+    const p1 = parseSummary(`<memory>
+title: รูนผูกขาด
+keys: รูนผูกขาด, กระโจมพักแรม
+facts: none
+summary:
+- กาเบรียลและบรูตัสพูดคุยกันในกระโจม
+where: กระโจมพักแรม
+cast:
+none
+</memory>`);
+    assert.equal(p1.text, '- กาเบรียลและบรูตัสพูดคุยกันในกระโจม');
+    assert.equal(p1.where, 'กระโจมพักแรม');
+    assert.deepEqual(p1.cast, []);
+
+    for (const empty of ['none', 'None.', '(none)', '*none*', 'ไม่มี', 'N/A', '—']) {
+        const p = parseSummary(`<memory>\ntitle: t\nkeys: k\nsummary:\n- เหตุการณ์\ncast:\n${empty}\n</memory>`);
+        assert.equal(p.text, '- เหตุการณ์', `cast:\\n${empty} should not leak into summary`);
+    }
+
+    // cast before summary with bare "none" still leaves the summary intact
+    assert.equal(takeCast('cast:\nnone\nsummary:\n- beat').rest, 'summary:\n- beat');
+    // facts with "none" on the next line (with or without bullet)
+    assert.equal(parseSummary('<memory>\ntitle: t\nkeys: k\nfacts:\nnone\nsummary:\n- beat\n</memory>').text, '- beat');
+    assert.equal(parseSummary('<memory>\ntitle: t\nkeys: k\nfacts:\n- none\nsummary:\n- beat\n</memory>').text, '- beat');
+    assert.equal(parseSummary('<memory>\ntitle: t\nkeys: k\nfacts:\n- คาริเป็นศิษย์หอคอย\nsummary:\n- beat\n</memory>').text, '- คาริเป็นศิษย์หอคอย\n- beat');
+});
+
+
