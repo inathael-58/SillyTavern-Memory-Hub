@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
-import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
+import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES, modulesFromTags } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
 
@@ -729,6 +729,22 @@ test('shouldSkipReconcile skips empty or unloaded chats so transient loads never
     assert.equal(shouldSkipReconcile([]), true);
     assert.equal(shouldSkipReconcile([{ mes: 'greeting' }]), false);
     assert.equal(shouldSkipReconcile([{ mes: 'a' }, { mes: 'b' }]), false);
+});
+
+test('mindgames and cultivation built-in modules have descriptions and match card tags', () => {
+    const mg = BUILTIN_MODULES.find(m => m.id === 'mindgames');
+    const cult = BUILTIN_MODULES.find(m => m.id === 'cultivation');
+    assert.ok(mg && mg.name && mg.desc && mg.fit && mg.overview);
+    assert.ok(cult && cult.name && cult.desc && cult.fit && cult.overview);
+    assert.deepEqual(modulesFromTags(['Mindgames', 'Cultivation'], BUILTIN_MODULES), ['mindgames', 'cultivation']);
+    assert.deepEqual(modulesFromTags(['ชิงไหวชิงพริบ', 'เซียน'], BUILTIN_MODULES), ['mindgames', 'cultivation']);
+    const prompt = buildPrompt([mg, cult]);
+    assert.match(prompt, /who holds leverage over whom/);
+    assert.match(prompt, /cultivation realms/);
+    assert.match(prompt, /blow-by-blow duels/);
+    const ov = buildOverviewRule([mg, cult]);
+    assert.match(ov, /Power & leverage:/);
+    assert.match(ov, /Cultivation & power:/);
 });
 
 
