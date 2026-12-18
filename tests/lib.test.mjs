@@ -1,7 +1,7 @@
 // Run: node --test tests/*.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
+import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
 import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
@@ -720,5 +720,16 @@ none
     assert.equal(parseSummary('<memory>\ntitle: t\nkeys: k\nfacts:\n- none\nsummary:\n- beat\n</memory>').text, '- beat');
     assert.equal(parseSummary('<memory>\ntitle: t\nkeys: k\nfacts:\n- คาริเป็นศิษย์หอคอย\nsummary:\n- beat\n</memory>').text, '- คาริเป็นศิษย์หอคอย\n- beat');
 });
+
+// ---------------------------------------------------------------- reconcile safety
+
+test('shouldSkipReconcile skips empty or unloaded chats so transient loads never wipe memories', () => {
+    assert.equal(shouldSkipReconcile(null), true);
+    assert.equal(shouldSkipReconcile(undefined), true);
+    assert.equal(shouldSkipReconcile([]), true);
+    assert.equal(shouldSkipReconcile([{ mes: 'greeting' }]), false);
+    assert.equal(shouldSkipReconcile([{ mes: 'a' }, { mes: 'b' }]), false);
+});
+
 
 

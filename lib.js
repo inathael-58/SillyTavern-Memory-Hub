@@ -1010,3 +1010,15 @@ export function carriedVariables(message) {
     const shown = Array.isArray(all) ? all[message.swipe_id ?? 0] : all;
     return shown && typeof shown === 'object' ? [structuredClone(shown)] : undefined;
 }
+
+/**
+ * Whether reconcile() should leave the chat's memories alone.
+ * When a chat is still loading or failed to load (e.g. a slow Termux/VPS),
+ * `chat` can be empty even though `chatMetadata` is already present; trimming
+ * memories against length 0 would wipe every auto memory and save the blank
+ * state back to disk.
+ */
+export function shouldSkipReconcile(chat) {
+    return !Array.isArray(chat) || chat.length === 0;
+}
+

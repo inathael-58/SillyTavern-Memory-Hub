@@ -28,7 +28,7 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, applyLore, arcBounds, blockKind, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, blockKind, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
 import { buildCastBackfillPrompt, allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.9'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.5.10'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -260,6 +260,26 @@ function state() {
     return st;
 }
 const saveState = () => ctx().saveMetadataDebounced();
+/**
+ * Writes chat metadata to disk right away instead of waiting for ST's
+ * debounced timer. On slow Termux / low-resource VPS setups, a debounced
+ * save can be dropped before /newchat, reload, or background suspension.
+ */
+async function saveStateNow({ quiet = false } = {}) {
+    const c = ctx();
+    try {
+        if (typeof c.saveMetadata === 'function') {
+            await c.saveMetadata();
+            return true;
+        }
+        c.saveMetadataDebounced?.();
+        return true;
+    } catch (err) {
+        console.error(LOG, 'saveMetadata failed', err);
+        if (!quiet) toast.err(`บันทึกความจำลงไฟล์แชทไม่สำเร็จ (${err?.message ?? err}) — ลองเช็คการเชื่อมต่อ/พื้นที่เซิร์ฟเวอร์ หรือสำรองความจำไว้ก่อน`, { timeOut: 12000 });
+        return false;
+    }
+}
 
 const tokenCache = new Map();
 async function countTokens(text) {
@@ -1121,7 +1141,7 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
     // behind newer ones takes the one of the memory before it
     if (!replaceId) mem.overviewAfter = updateOverview ? cur.overview
         : (latestOf(cur.memories.filter(m => m.source === 'auto' && m.end < start))?.overviewAfter ?? cur.baseOverview ?? '');
-    saveState();
+    await saveStateNow();
     if (cast.cast?.length) warnLoreRole(mem);
     return mem;
 }
@@ -1505,7 +1525,9 @@ async function confirmManual() {
 function reconcile({ announce = false } = {}) {
     const st = state();
     if (!st) return;
-    const len = ctx().chat.length;
+    const chat = ctx().chat;
+    if (shouldSkipReconcile(chat)) return;
+    const len = chat.length;
     let changed = false;
     const before = st.memories.length;
     st.memories = st.memories.filter(m => m.source !== 'auto' || m.end <= len - 1);
@@ -1738,7 +1760,7 @@ async function makeArc(step, { arcId = null } = {}) {
         if (last) last.overviewAfter = parsed.overview;
         anchored = true;
     }
-    saveState();
+    await saveStateNow();
     return { arc, cut, anchored };
 }
 
@@ -1772,7 +1794,7 @@ async function anchorOverview() {
     cur.overview = overview;
     const last = latestOf(cur.memories.filter(m => m.source === 'auto'));
     if (last) last.overviewAfter = overview;
-    saveState();
+    await saveStateNow();
     return true;
 }
 
@@ -2376,13 +2398,22 @@ async function continueInNewChat() {
     const old = structuredClone(state());
     const lastBot = [...c.chat].reverse().find(m => !m.is_user && !m.is_system && String(m.mes ?? '').trim());
 
-    await c.executeSlashCommandsWithOptions('/newchat');
-    for (let i = 0; i < 50 && ctx().getCurrentChatId() === oldId; i++) await wait(200);
-    if (ctx().getCurrentChatId() === oldId) return toast.err('สร้างแชทใหม่ไม่สำเร็จ');
-    await wait(600); // let the greeting land
+    // Flush any pending debounced metadata save to disk before /newchat swaps
+    // chat_metadata, so memories in the old chat are never lost on switch.
+    const savedOld = await saveStateNow();
+    if (!savedOld) {
+        const go = await c.callGenericPopup('บันทึกความจำของแชทเดิมลงไฟล์ไม่สำเร็จ หากเริ่มแชทใหม่ตอนนี้ความจำที่เพิ่งสรุปอาจหายจากแชทเดิม ยังจะเริ่มแชทใหม่ต่อไหม?', c.POPUP_TYPE.CONFIRM);
+        if (!go) return;
+    }
 
-    const n = ctx();
-    n.chatMetadata[MODULE] = {
+    await c.executeSlashCommandsWithOptions('/newchat');
+    for (let i = 0; i < 60 && ctx().getCurrentChatId() === oldId; i++) await wait(200);
+    if (ctx().getCurrentChatId() === oldId) return toast.err('สร้างแชทใหม่ไม่สำเร็จ');
+    // Wait for the new chat's greeting/messages to land (slow Termux/VPS can take > 600ms)
+    for (let i = 0; i < 25 && !(ctx().chat?.length > 0); i++) await wait(200);
+    await wait(400);
+
+    const carriedState = {
         v: 1,
         overview: old.overview,
         baseOverview: old.overview,
@@ -2411,29 +2442,55 @@ async function continueInNewChat() {
         })),
     };
 
-    if (lastBot) {
-        const base = n.chat[0] && !n.chat[0].is_user ? n.chat[0] : { is_user: false, is_system: false };
-        const msg = {
-            ...base,
-            name: lastBot.name,
-            is_user: false,
-            is_system: false,
-            mes: lastBot.mes,
-            swipes: [lastBot.mes],
-            swipe_id: 0,
-            send_date: n.humanizedDateTime?.() ?? base.send_date,
-            extra: {},
-        };
-        delete msg.swipe_info;
-        // the bot's per-message state (Tavern Helper / MVU) travels with the text; the greeting's would be stale
-        const vars = carriedVariables(lastBot);
-        if (vars) msg.variables = vars; else delete msg.variables;
-        if (lastBot.original_avatar) msg.original_avatar = lastBot.original_avatar;
-        if (lastBot.force_avatar) msg.force_avatar = lastBot.force_avatar;
-        n.chat.splice(0, n.chat.length, msg);
+    const applyCarried = () => {
+        const n = ctx();
+        n.chatMetadata[MODULE] = structuredClone(carriedState);
+        if (lastBot) {
+            const base = n.chat[0] && !n.chat[0].is_user ? n.chat[0] : { is_user: false, is_system: false };
+            const msg = {
+                ...base,
+                name: lastBot.name,
+                is_user: false,
+                is_system: false,
+                mes: lastBot.mes,
+                swipes: [lastBot.mes],
+                swipe_id: 0,
+                send_date: n.humanizedDateTime?.() ?? base.send_date,
+                extra: {},
+            };
+            delete msg.swipe_info;
+            // the bot's per-message state (Tavern Helper / MVU) travels with the text; the greeting's would be stale
+            const vars = carriedVariables(lastBot);
+            if (vars) msg.variables = vars; else delete msg.variables;
+            if (lastBot.original_avatar) msg.original_avatar = lastBot.original_avatar;
+            if (lastBot.force_avatar) msg.force_avatar = lastBot.force_avatar;
+            n.chat.splice(0, n.chat.length, msg);
+        }
+        return n;
+    };
+
+    let n = applyCarried();
+    try {
+        await n.saveChat();
+    } catch (err) {
+        console.error(LOG, 'continueInNewChat saveChat failed', err);
+        return toast.err(`บันทึกแชทใหม่ไม่สำเร็จ (${err?.message ?? err}) — ลองเช็คการเชื่อมต่อ/พื้นที่เซิร์ฟเวอร์ (ความจำยังอยู่ในแชทเดิม)`, { timeOut: 15000 });
     }
-    await n.saveChat();
     await n.reloadCurrentChat();
+
+    // Verify the carried memories actually survived the reload (slow Termux/VPS race)
+    if (old.memories.length > 0 && (ctx().chatMetadata?.[MODULE]?.memories?.length ?? 0) < old.memories.length) {
+        n = applyCarried();
+        try {
+            await n.saveChat();
+            await n.reloadCurrentChat();
+        } catch (err) {
+            console.error(LOG, 'continueInNewChat retry saveChat failed', err);
+        }
+        if ((ctx().chatMetadata?.[MODULE]?.memories?.length ?? 0) < old.memories.length) {
+            return toast.err('สร้างแชทใหม่แล้ว แต่บันทึกความจำลงแชทใหม่ไม่สำเร็จ — กลับไปเปิดแชทเดิมเพื่อตรวจสอบหรือสำรองความจำไว้ก่อน', { timeOut: 15000 });
+        }
+    }
     toast.ok(`เริ่มแชทใหม่แล้ว พกความจำมา ${old.memories.length} ก้อน${old.arcs?.length ? ` ${old.arcs.length} ภาค` : ''}`);
 }
 
