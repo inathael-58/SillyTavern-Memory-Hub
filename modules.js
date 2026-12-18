@@ -177,6 +177,39 @@ export const BUILTIN_MODULES = Object.freeze([
         words: 10,
         overviewWords: 30,
     },
+    {
+        id: 'mindgames',
+        name: 'จิตวิทยา / อำนาจต่อรอง',
+        desc: 'ไพ่เหนือกว่า จุดอ่อน พันธสัญญา หนี้บุญคุณ ความระแวง เส้นแบ่งที่ถูกล้ำ',
+        fit: 'ดาร์กโรแมนซ์ enemies-to-lovers ชิงไหวชิงพริบ มาเฟีย วังหลัง — เรื่องที่ตัวละครต่อรอง กดดัน และเล่นเกมอำนาจกัน',
+        tags: ['mindgames', 'mind games', 'psychological', 'power dynamics', 'dark romance', 'enemies to lovers', 'mafia', 'จิตวิทยา', 'อำนาจต่อรอง', 'ชิงไหวชิงพริบ', 'ดาร์กโรแมนซ์', 'มาเฟีย', 'วังหลัง'],
+        keep: [
+            'who holds leverage over whom: blackmail, secrets used as bargaining chips, favours, debts and contracts or oaths',
+            'power shifts, mind games, manipulation, tests of loyalty, suspicion and trust gained or broken',
+            'boundaries crossed or enforced, unspoken threats, and vulnerabilities a character exposed or hid',
+        ],
+        keys: 'debts, pacts, leverage, rivals, weak points',
+        overview: 'Power & leverage: who holds the upper hand, active pacts or debts, suspicions and vulnerabilities',
+        words: 30,
+        overviewWords: 80,
+    },
+    {
+        id: 'cultivation',
+        name: 'บำเพ็ญเพียร / พลังวิเศษ',
+        desc: 'ขั้นพลัง เคล็ดวิชา อาวุธวิเศษ สำนัก ศิษย์-อาจารย์ พิษหรือบาดแผลภายใน',
+        fit: 'เซียน กำลังภายใน ยุทธภพ แฟนตาซีสายขั้นพลัง — บอทที่มีลำดับขั้นพลัง สำนัก เคล็ดวิชา และหนี้แค้น',
+        tags: ['cultivation', 'xianxia', 'wuxia', 'martial arts', 'บำเพ็ญเพียร', 'เซียน', 'กำลังภายใน', 'ยุทธภพ', 'ฝึกตน', 'ขั้นพลัง'],
+        keep: [
+            'cultivation realms, breakthroughs, bottlenecks and power tiers of key characters (final state only)',
+            'techniques, artefacts, elixirs, formations and spirit beasts gained, mastered, damaged or lost',
+            'sect affiliations, master-disciple ties, blood feuds, karma or oaths, and internal injuries, curses or poisons',
+        ],
+        skip: ['blow-by-blow duels and technique flourishes (keep only the outcome and cost)'],
+        keys: 'realms, techniques, artefacts, sects, poisons',
+        overview: 'Cultivation & power: current realms, key techniques or artefacts, sect ties and lasting injuries or curses',
+        words: 30,
+        overviewWords: 90,
+    },
 ]);
 
 const BASE_KEEP = [

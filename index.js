@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.11'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.6.0'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
