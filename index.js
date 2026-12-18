@@ -37,7 +37,7 @@ const MODULE = 'memory_hub';
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.5.10'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.5.11'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -2406,12 +2406,17 @@ async function continueInNewChat() {
         if (!go) return;
     }
 
+    const isNewChat = () => {
+        const id = ctx().getCurrentChatId();
+        return !!id && id !== oldId;
+    };
     await c.executeSlashCommandsWithOptions('/newchat');
-    for (let i = 0; i < 60 && ctx().getCurrentChatId() === oldId; i++) await wait(200);
-    if (ctx().getCurrentChatId() === oldId) return toast.err('สร้างแชทใหม่ไม่สำเร็จ');
-    // Wait for the new chat's greeting/messages to land (slow Termux/VPS can take > 600ms)
+    for (let i = 0; i < 60 && !isNewChat(); i++) await wait(200);
+    if (!isNewChat()) return toast.err('สร้างแชทใหม่ไม่สำเร็จ');
+    // Wait for the new chat's greeting/messages to land (slow Termux/VPS/Tailscale can take > 600ms)
     for (let i = 0; i < 25 && !(ctx().chat?.length > 0); i++) await wait(200);
     await wait(400);
+    if (!isNewChat()) return toast.err('แชทใหม่ยังไม่พร้อม ยกเลิกการเขียนเพื่อไม่ให้กระทบแชทเดิม');
 
     const carriedState = {
         v: 1,
