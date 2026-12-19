@@ -122,9 +122,11 @@ export function parseSummary(raw) {
 
     const memMatch = /<memory>([\s\S]*?)(?:<\/memory>|$)/i.exec(txt);
     let body = (memMatch ? memMatch[1] : txt).trim();
-    // the cast registry's lines come off first, so they never end up in the memory's text
+    // the cast registry's and timeline's lines come off first, so they never end up in the memory's text
     const castPart = takeCast(body);
     body = castPart.rest;
+    const timePart = takeTime(body);
+    body = timePart.rest;
 
     let title = '';
     let keys = [];
@@ -154,7 +156,7 @@ export function parseSummary(raw) {
     body = body.replace(/^\s*(?:summary|สรุป)\s*[:：]\s*/im, '').trim();
     if (facts) body = `- ${facts}\n${body}`.trim();
 
-    return { title: safeSlice(title, 120), keys: [...new Set(keys)].slice(0, 12), text: body, overview, cast: castPart.cast, where: castPart.where };
+    return { title: safeSlice(title, 120), keys: [...new Set(keys)].slice(0, 12), text: body, overview, cast: castPart.cast, where: castPart.where, time: timePart.time };
 }
 
 // ---------------------------------------------------------------- cast registry (ทะเบียนตัวละคร)
@@ -192,7 +194,10 @@ const EMPTY_VALUE = /^[(\[]?(?:none|n\/a|-|—|\?|ไม่มี|unknown|not (?
 const isEmptyValue = s => EMPTY_VALUE.test(String(s ?? '').replace(/^[\s"'“”*_`]+|[\s"'“”*_`]+$/g, ''));
 const CAST_HEAD = /^\s*(?:cast|characters|ตัวละคร)\s*[:：]\s*(.*)$/i;
 const WHERE_HEAD = /^\s*(?:where|scene|สถานที่)\s*[:：]\s*(.*)$/i;
-const OTHER_HEAD = /^\s*(?:title|ชื่อ|keys?|keywords?|คีย์|facts?|ข้อเท็จจริง|summary|สรุป|where|scene|สถานที่|cast|characters|ตัวละคร)\s*[:：]/i;
+const ELAPSED_HEAD = /^\s*(?:elapsed|time\s*passed|เวลาที่ผ่าน(?:ไป)?)\s*[:：][ \t]*(.*)$/i;
+const DATE_HEAD = /^\s*(?:date|in-?story\s*date|วันที่(?:ในเรื่อง)?)\s*[:：][ \t]*(.*)$/i;
+const TIMELINE_HEAD = /^\s*(?:timeline|milestone|ไทม์ไลน์)\s*[:：][ \t]*(.*)$/i;
+const OTHER_HEAD = /^\s*(?:title|ชื่อ|keys?|keywords?|คีย์|facts?|ข้อเท็จจริง|summary|สรุป|where|scene|สถานที่|cast|characters|ตัวละคร|elapsed|time\s*passed|เวลาที่ผ่าน(?:ไป)?|date|in-?story\s*date|วันที่(?:ในเรื่อง)?|timeline|milestone|ไทม์ไลน์)\s*[:：]/i;
 
 /** One "- Name | field: value | …" line. @returns {object|null} */
 export function parseCastLine(line) {
@@ -867,14 +872,25 @@ export function agoText(n) {
 /**
  * The label in front of a recalled memory or arc: where it sits in the story,
  * so the model can tell old facts from current ones.
- * @param {{kind:'arc'|'memory', index:number, total:number, start?:number, end?:number, chatLength:number, earlier?:boolean}} o
+ * @param {{kind:'arc'|'memory', index:number, total:number, start?:number, end?:number, chatLength:number, earlier?:boolean, storyTime?:{dayNum?:number, yearNum?:number, date?:string, deltaDays?:number, calendar?:{daysPerMonth:number, daysPerYear:number}}|null}} o
  */
-export function ageTag({ kind, index, total, start = -1, end = -1, chatLength, earlier = false }) {
+export function ageTag({ kind, index, total, start = -1, end = -1, chatLength, earlier = false, storyTime = null }) {
     const parts = [`${kind === 'arc' ? 'Arc' : 'Memory'} ${index}/${total}`];
+    const hasStoryAge = !!(storyTime && Number.isFinite(storyTime.deltaDays) && storyTime.deltaDays >= 1);
+    if (storyTime) {
+        const dateStr = String(storyTime.date ?? '').trim();
+        const label = dateStr && [...dateStr].length <= 24
+            ? dateStr
+            : (storyTime.yearNum && storyTime.dayNum ? `Y${storyTime.yearNum} D${storyTime.dayNum}` : '');
+        if (label) parts.push(label);
+        if (hasStoryAge) parts.push(`~${formatElapsed(storyTime.deltaDays, { lang: 'en', calendar: storyTime.calendar, compact: true })} ago in-story`);
+    }
     if (end >= 0) {
         parts.push(start >= 0 && start !== end ? `#${start}–#${end}` : `#${end}`);
-        const ago = agoText(chatLength - 1 - end);
-        if (ago) parts.push(ago);
+        if (!hasStoryAge) {
+            const ago = agoText(chatLength - 1 - end);
+            if (ago) parts.push(ago);
+        }
     } else if (earlier) parts.push('from an earlier chat');
     return `[${parts.join(' · ')}]`;
 }
@@ -1022,3 +1038,561 @@ export function shouldSkipReconcile(chat) {
     return !Array.isArray(chat) || chat.length === 0;
 }
 
+
+// ---------------------------------------------------------------- story clock & timeline (นาฬิกาเรื่อง & ไทม์ไลน์)
+//
+// Active only when a bot uses the built-in `time` module. Each memory carries
+// only the delta time passed during that chunk (`elapsed`), an optional in-story
+// date/season (`date`), and an optional 1-line append-only milestone (`entry`).
+// Cumulative duration and the full timeline are always folded in story order
+// from those deltas + user edits/anchors/seed, so the LLM never does arithmetic
+// and branching/deleting/re-summarizing stays consistent automatically.
+
+export const DEFAULT_CALENDAR = Object.freeze({ daysPerMonth: 30, daysPerYear: 365 });
+
+function normCalendar(cal) {
+    const dpm = Math.max(1, Math.min(1000, Math.round(Number(cal?.daysPerMonth) || DEFAULT_CALENDAR.daysPerMonth)));
+    const dpy = Math.max(dpm, Math.min(100000, Math.round(Number(cal?.daysPerYear) || DEFAULT_CALENDAR.daysPerYear)));
+    return { daysPerMonth: dpm, daysPerYear: dpy };
+}
+
+/**
+ * Extracts `elapsed:`, `date:`, and `timeline:` lines from a `<memory>` body
+ * so they never leak into `mem.text`. Handles bare `none` on the next line.
+ * @returns {{rest:string, time:{elapsed:string, date:string, entry:string}|null}}
+ */
+export function takeTime(body) {
+    const lines = String(body ?? '').split(/\r?\n/);
+    const keep = [];
+    let found = false;
+    let elapsed = '';
+    let date = '';
+    let entry = '';
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        let kind = '';
+        let inline = '';
+        let m;
+        if ((m = ELAPSED_HEAD.exec(line))) { kind = 'elapsed'; inline = m[1]; }
+        else if ((m = DATE_HEAD.exec(line))) { kind = 'date'; inline = m[1]; }
+        else if ((m = TIMELINE_HEAD.exec(line))) { kind = 'entry'; inline = m[1]; }
+
+        if (!kind) { keep.push(line); continue; }
+        found = true;
+        let v = inline.trim();
+        if (!v && i + 1 < lines.length) {
+            const next = lines[i + 1];
+            if (next.trim() && !OTHER_HEAD.test(next)) {
+                i++;
+                v = next.replace(/^\s*[-*•]\s*/, '').trim();
+            }
+        }
+        if (kind === 'entry') v = v.replace(/^\s*[-*•]\s*/, '').trim();
+        if (!v || isEmptyValue(v) || /^<.*>$/.test(v)) continue;
+        if (kind === 'elapsed') elapsed = safeSlice(v, 80);
+        else if (kind === 'date') date = safeSlice(v, 120);
+        else if (kind === 'entry') entry = safeSlice(v, 220);
+    }
+
+    return { rest: keep.join('\n').trim(), time: found ? { elapsed, date, entry } : null };
+}
+
+const THAI_DIGITS = /[๐-๙]/g;
+const ZERO_ELAPSED = /^(?:0+|none|same\s*(?:day|scene|moment|time)|no\s*time(?:\s*passed)?|immediate(?:ly)?|instant|ไม่ข้าม(?:วัน|เวลา)?|วันเดียวกัน|ฉากเดิม|ต่อเนื่องทันที|ไม่มี|ไม่ผ่าน)$/i;
+
+/**
+ * Parses compound English & Thai durations into numeric days (rounded to 4 decimals).
+ * Returns `0` for explicit zero/same-scene phrases, and `null` for unparseable non-empty text.
+ * Single-letter `m` means months (`+3m`, `1y 2m 5d`), unless immediately preceded by an hour unit (`2h 30m`).
+ * @returns {number|null}
+ */
+export function parseElapsed(raw, calendar = DEFAULT_CALENDAR) {
+    const cal = normCalendar(calendar);
+    let s = String(raw ?? '')
+        .replace(THAI_DIGITS, ch => String(ch.charCodeAt(0) - 0x0E50))
+        .trim()
+        .replace(/^[\s"'“”‘’(\[*_`]+|[\s"'“”‘’)\]*_`]+$/g, '')
+        .trim();
+    if (!s || isEmptyValue(s) || ZERO_ELAPSED.test(s)) return 0;
+
+    let total = 0;
+    let matched = false;
+    let prevKind = '';
+
+    // Standalone Thai half-units (e.g. ครึ่งวัน, ครึ่งเดือน, ครึ่งปี, ครึ่งชั่วโมง)
+    const halfRe = /ครึ่ง\s*(ปี|เดือน|สัปดาห์|อาทิตย์|วัน|ชั่วโมง|ชม\.?)/gi;
+    const strippedHalf = s.replace(halfRe, (_, unit) => {
+        matched = true;
+        const u = unit.toLowerCase();
+        if (u === 'ปี') { total += cal.daysPerYear / 2; prevKind = 'y'; }
+        else if (u === 'เดือน') { total += cal.daysPerMonth / 2; prevKind = 'mo'; }
+        else if (u === 'สัปดาห์' || u === 'อาทิตย์') { total += 3.5; prevKind = 'w'; }
+        else if (u === 'วัน') { total += 0.5; prevKind = 'd'; }
+        else { total += 0.5 / 24; prevKind = 'h'; }
+        return ' ';
+    });
+
+    // Numeric unit pairs (English + Thai), with optional trailing "ครึ่ง"
+    const unitRe = /(\d+(?:\.\d+)?)\s*(years?|yrs?|y|months?|mons?|mos?|mo|minutes?|mins?|m|weeks?|wks?|w|days?|d|hours?|hrs?|h|ปี|เดือน|สัปดาห์|อาทิตย์|วัน|ชั่วโมง|ชม\.?|นาที)(?![a-z])(?:\s*(ครึ่ง))?/gi;
+    let m;
+    while ((m = unitRe.exec(strippedHalf))) {
+        const val = parseFloat(m[1]);
+        if (!Number.isFinite(val)) continue;
+        const u = m[2].toLowerCase().replace(/\.$/, '');
+        const half = !!m[3];
+        const qty = val + (half ? 0.5 : 0);
+        matched = true;
+
+        if (u === 'y' || u === 'yr' || u === 'yrs' || u === 'year' || u === 'years' || u === 'ปี') {
+            total += qty * cal.daysPerYear;
+            prevKind = 'y';
+        } else if (u === 'mo' || u === 'mos' || u === 'mon' || u === 'mons' || u === 'month' || u === 'months' || u === 'เดือน') {
+            total += qty * cal.daysPerMonth;
+            prevKind = 'mo';
+        } else if (u === 'w' || u === 'wk' || u === 'wks' || u === 'week' || u === 'weeks' || u === 'สัปดาห์' || u === 'อาทิตย์') {
+            total += qty * 7;
+            prevKind = 'w';
+        } else if (u === 'd' || u === 'day' || u === 'days' || u === 'วัน') {
+            total += qty;
+            prevKind = 'd';
+        } else if (u === 'h' || u === 'hr' || u === 'hrs' || u === 'hour' || u === 'hours' || u === 'ชั่วโมง' || u === 'ชม') {
+            total += qty / 24;
+            prevKind = 'h';
+        } else if (u === 'min' || u === 'mins' || u === 'minute' || u === 'minutes' || u === 'นาที') {
+            total += qty / 1440;
+            prevKind = 'min';
+        } else if (u === 'm') {
+            if (prevKind === 'h') {
+                total += qty / 1440;
+                prevKind = 'min';
+            } else {
+                total += qty * cal.daysPerMonth;
+                prevKind = 'mo';
+            }
+        }
+    }
+
+    if (!matched) return null;
+    return Math.round(total * 10000) / 10000;
+}
+
+/**
+ * Splits non-negative `totalDays` into `{ years, months, days, totalWholeDays }`.
+ */
+export function splitDays(totalDays, calendar = DEFAULT_CALENDAR) {
+    const cal = normCalendar(calendar);
+    const totalWholeDays = Math.max(0, Math.floor((Number(totalDays) || 0) + 1e-6));
+    const years = Math.floor(totalWholeDays / cal.daysPerYear);
+    const rem = totalWholeDays % cal.daysPerYear;
+    const months = Math.floor(rem / cal.daysPerMonth);
+    const days = rem % cal.daysPerMonth;
+    return { years, months, days, totalWholeDays };
+}
+
+/**
+ * Formats an elapsed duration in English (for prompt labels) or Thai (for UI).
+ */
+export function formatElapsed(totalDays, { lang = 'en', calendar = DEFAULT_CALENDAR, compact = false } = {}) {
+    const { years, months, days, totalWholeDays } = splitDays(totalDays, calendar);
+    if (lang === 'th') {
+        if (totalWholeDays === 0) return compact ? '< 1 วัน' : 'วันแรก (ยังไม่ข้ามวัน)';
+        const parts = [];
+        if (years) parts.push(`${years} ปี`);
+        if (months) parts.push(`${months} เดือน`);
+        if (days) parts.push(`${days} วัน`);
+        return parts.join(' ');
+    }
+    if (totalWholeDays === 0) return compact ? '0d' : 'Day 1 (same day)';
+    const parts = [];
+    if (compact) {
+        if (years) parts.push(`${years}y`);
+        if (months) parts.push(`${months}m`);
+        if (days) parts.push(`${days}d`);
+        return parts.join(' ');
+    }
+    if (years) parts.push(`${years} ${years === 1 ? 'year' : 'years'}`);
+    if (months) parts.push(`${months} ${months === 1 ? 'month' : 'months'}`);
+    if (days) parts.push(`${days} ${days === 1 ? 'day' : 'days'}`);
+    return parts.join(' ');
+}
+
+/**
+ * Folds per-memory time deltas + user seed, anchors, overrides, and manual entries
+ * in story order. Pure & synchronous.
+ */
+export function foldTimeline(memories, edits = {}) {
+    const cal = normCalendar(edits?.calendar);
+    const seed = edits?.seed ?? {};
+    let totalDays = Math.max(0,
+        (Number(seed.years) || 0) * cal.daysPerYear +
+        (Number(seed.months) || 0) * cal.daysPerMonth +
+        (Number(seed.days) || 0),
+    );
+    const startDate = String(seed.startDate ?? '').trim();
+    let currentDate = String(seed.currentDate ?? '').trim() || startDate;
+
+    const entries = [];
+    const byMem = new Map();
+
+    // 1. Pre-tracking seed entries (e.g. pasted from notes or As you command)
+    (seed.entries ?? []).forEach((se, idx) => {
+        const text = String(se?.text ?? '').trim();
+        if (!text) return;
+        entries.push({
+            id: se.id || `seed_${idx + 1}`,
+            kind: 'seed',
+            memId: null,
+            atDays: null,
+            dayNum: null,
+            yearNum: 0,
+            date: String(se.date ?? '').trim(),
+            text,
+            pinned: !!se.pinned,
+            edited: false,
+        });
+    });
+
+    // Organize manual entries by placement
+    const manualByAfter = new Map();
+    const manualBefore = [];
+    const manualTail = [];
+    for (const u of edits?.manual ?? []) {
+        if (!u || !String(u.text ?? '').trim()) continue;
+        if (u.beforeStart) manualBefore.push(u);
+        else if (u.afterMemId) {
+            if (!manualByAfter.has(u.afterMemId)) manualByAfter.set(u.afterMemId, []);
+            manualByAfter.get(u.afterMemId).push(u);
+        } else {
+            manualTail.push(u);
+        }
+    }
+
+    const seedSp = splitDays(totalDays, cal);
+    for (const u of manualBefore) {
+        entries.push({
+            id: u.id,
+            kind: 'manual',
+            memId: null,
+            afterMemId: null,
+            beforeStart: true,
+            atDays: totalDays,
+            dayNum: seedSp.totalWholeDays + 1,
+            yearNum: seedSp.years + 1,
+            date: String(u.date ?? '').trim() || currentDate,
+            text: String(u.text).trim(),
+            pinned: !!u.pinned,
+            edited: false,
+        });
+    }
+
+    // 2. Walk memories in story order
+    const list = memories ?? [];
+    for (const mem of list) {
+        if (!mem?.id) continue;
+        const t = mem.time;
+        const ov = edits?.overrides?.[mem.id];
+        const anc = edits?.anchors?.[mem.id];
+
+        let deltaDays = 0;
+        if (typeof ov?.elapsedDays === 'number' && Number.isFinite(ov.elapsedDays)) {
+            deltaDays = ov.elapsedDays;
+        } else if (typeof t?.elapsedDays === 'number' && Number.isFinite(t.elapsedDays)) {
+            deltaDays = t.elapsedDays;
+        } else if (t?.elapsed) {
+            deltaDays = parseElapsed(t.elapsed, cal) ?? 0;
+        }
+        deltaDays = Math.max(0, deltaDays);
+        totalDays = Math.round((totalDays + deltaDays) * 10000) / 10000;
+
+        if (typeof anc?.totalDays === 'number' && Number.isFinite(anc.totalDays)) {
+            totalDays = Math.max(0, anc.totalDays);
+        }
+
+        const ancDate = anc?.date != null ? String(anc.date).trim() : '';
+        const ovDate = ov?.date != null ? String(ov.date).trim() : '';
+        const tDate = t?.date != null ? String(t.date).trim() : '';
+        if (ancDate) currentDate = ancDate;
+        else if (ovDate) currentDate = ovDate;
+        else if (tDate) currentDate = tDate;
+
+        const sp = splitDays(totalDays, cal);
+        const dayNum = sp.totalWholeDays + 1;
+        const yearNum = sp.years + 1;
+        const anchored = (typeof anc?.totalDays === 'number' && Number.isFinite(anc.totalDays)) || !!ancDate;
+        byMem.set(mem.id, { totalDays, deltaDays, date: currentDate, dayNum, yearNum, anchored });
+
+        const entryText = (ov && 'text' in ov) ? String(ov.text ?? '').trim() : String(t?.entry ?? '').trim();
+        if (entryText && !ov?.hidden) {
+            entries.push({
+                id: mem.id,
+                kind: 'auto',
+                memId: mem.id,
+                start: mem.start,
+                end: mem.end,
+                atDays: totalDays,
+                dayNum,
+                yearNum,
+                date: currentDate,
+                text: entryText,
+                pinned: !!ov?.pinned,
+                edited: !!(ov && 'text' in ov),
+                deltaDays,
+                anchored,
+            });
+        }
+
+        for (const u of manualByAfter.get(mem.id) ?? []) {
+            entries.push({
+                id: u.id,
+                kind: 'manual',
+                memId: null,
+                afterMemId: mem.id,
+                atDays: totalDays,
+                dayNum,
+                yearNum,
+                date: String(u.date ?? '').trim() || currentDate,
+                text: String(u.text).trim(),
+                pinned: !!u.pinned,
+                edited: false,
+            });
+        }
+    }
+
+    // 3. Tail manual entries (after latest memory)
+    const finalSp = splitDays(totalDays, cal);
+    const finalDayNum = finalSp.totalWholeDays + 1;
+    const finalYearNum = finalSp.years + 1;
+    for (const u of manualTail) {
+        entries.push({
+            id: u.id,
+            kind: 'manual',
+            memId: null,
+            afterMemId: null,
+            atDays: totalDays,
+            dayNum: finalDayNum,
+            yearNum: finalYearNum,
+            date: String(u.date ?? '').trim() || currentDate,
+            text: String(u.text).trim(),
+            pinned: !!u.pinned,
+            edited: false,
+        });
+    }
+
+    const hasData = totalDays > 0 || !!currentDate || !!startDate || entries.length > 0 || list.some(m => m?.time != null);
+    return {
+        calendar: cal,
+        totalDays,
+        dayNum: finalDayNum,
+        elapsed: finalSp,
+        startDate,
+        currentDate,
+        hasData,
+        entries,
+        byMem,
+    };
+}
+
+/** Formats one timeline entry line for prompt injection. */
+export function formatTimelineLine(entry) {
+    const tag = entry.kind === 'seed' && entry.atDays == null
+        ? 'Earlier'
+        : `Y${entry.yearNum} D${entry.dayNum}`;
+    const head = entry.date ? `${tag} · ${entry.date}` : tag;
+    return `• [${head}] ${entry.text}`;
+}
+
+/**
+ * Builds the compact `KEY_TIMELINE` prompt block with token/char budget awareness.
+ * Priority: pinned entries -> newest entries (up to `maxRecent`) -> query-matched older entries.
+ */
+export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRecent = 12, maxRecalled = 2, costs = null, tokenBudget = 0 } = {}) {
+    if (!folded?.hasData) return { text: '', sentIds: [], omitted: 0, pinnedCount: 0, recalledIds: [], header: '' };
+
+    const headParts = [`Elapsed since start: ${formatElapsed(folded.totalDays, { lang: 'en', calendar: folded.calendar })} (Day ${folded.dayNum})`];
+    if (folded.currentDate) headParts.push(`Current date: ${folded.currentDate}`);
+    if (folded.startDate) headParts.push(`Started: ${folded.startDate}`);
+    const header = `[Story Clock — ${headParts.join(' · ')}]`;
+
+    const entries = folded.entries ?? [];
+    if (!entries.length) {
+        return { text: header, sentIds: [], omitted: 0, pinnedCount: 0, recalledIds: [], header };
+    }
+
+    const useTokens = tokenBudget > 0;
+    const estimateStr = s => (useTokens ? Math.ceil(s.length / 2.2) : s.length);
+    const lineOf = new Map();
+    const costOf = e => {
+        const line = lineOf.get(e.id) ?? formatTimelineLine(e);
+        lineOf.set(e.id, line);
+        if (useTokens && costs && costs.has(e.id)) return costs.get(e.id);
+        return estimateStr(line);
+    };
+
+    const sectionHead = '[Timeline (chronological; newer entries reflect later events)]';
+    const overhead = estimateStr(header) + estimateStr(sectionHead) + (useTokens ? 20 : 80);
+    let remaining = Math.max(0, (useTokens ? tokenBudget : maxChars) - overhead);
+
+    const chosen = new Set();
+    let pinnedCount = 0;
+
+    // 1. Pinned entries (always included, even if over budget)
+    entries.forEach((e, idx) => {
+        if (!e.pinned) return;
+        chosen.add(idx);
+        pinnedCount++;
+        remaining = Math.max(0, remaining - costOf(e));
+    });
+
+    // 2. Newest entries backwards, up to maxRecent while budget allows
+    let recentCount = 0;
+    for (let idx = entries.length - 1; idx >= 0 && recentCount < maxRecent; idx--) {
+        if (chosen.has(idx)) continue;
+        const c = costOf(entries[idx]);
+        if (c > remaining) continue;
+        chosen.add(idx);
+        remaining -= c;
+        recentCount++;
+    }
+
+    // 3. Query-matched older entries, up to maxRecalled while budget allows
+    const recalledIds = [];
+    if (query && remaining > 0 && maxRecalled > 0) {
+        const qSet = new Set(tokenize(query));
+        if (qSet.size > 0) {
+            const scored = [];
+            entries.forEach((e, idx) => {
+                if (chosen.has(idx)) return;
+                const toks = new Set(tokenize(`${e.date ?? ''} ${e.text ?? ''}`));
+                let score = 0;
+                for (const w of qSet) if (toks.has(w)) score++;
+                if (score > 0) scored.push({ idx, score });
+            });
+            scored.sort((a, b) => (b.score - a.score) || (b.idx - a.idx));
+            for (const cand of scored) {
+                if (recalledIds.length >= maxRecalled) break;
+                const c = costOf(entries[cand.idx]);
+                if (c > remaining) continue;
+                chosen.add(cand.idx);
+                remaining -= c;
+                recalledIds.push(entries[cand.idx].id);
+            }
+        }
+    }
+
+    const selectedIdx = [...chosen].sort((a, b) => a - b);
+    const selected = selectedIdx.map(i => entries[i]);
+    const omitted = entries.length - selected.length;
+
+    const lines = [header];
+    if (omitted > 0) {
+        const omittedYears = [];
+        entries.forEach((e, idx) => {
+            if (!chosen.has(idx) && e.yearNum > 0) omittedYears.push(e.yearNum);
+        });
+        const unit = omitted === 1 ? 'milestone' : 'milestones';
+        if (omittedYears.length) {
+            const minY = Math.min(...omittedYears);
+            const maxY = Math.max(...omittedYears);
+            const span = minY === maxY ? `Year ${minY}` : `Year ${minY}–Year ${maxY}`;
+            lines.push(`[Earlier timeline archived: ${omitted} ${unit} across ${span}]`);
+        } else {
+            lines.push(`[Earlier timeline archived: ${omitted} ${unit}]`);
+        }
+    }
+    if (selected.length) {
+        lines.push(sectionHead);
+        for (const e of selected) lines.push(lineOf.get(e.id) ?? formatTimelineLine(e));
+    }
+
+    return {
+        text: lines.join('\n'),
+        sentIds: selected.map(e => e.id),
+        omitted,
+        pinnedCount,
+        recalledIds,
+        header,
+    };
+}
+
+/**
+ * Drops anchors, overrides, and anchored manual entries referencing memories
+ * that no longer exist (e.g. after branching/reconcile). Preserves seed,
+ * calendar, and unanchored manual entries.
+ */
+export function pruneTimelineEdits(edits, liveMemIds) {
+    if (!edits || typeof edits !== 'object') return { edits, changed: false };
+    const live = liveMemIds instanceof Set ? liveMemIds : new Set(liveMemIds ?? []);
+    let changed = false;
+    const out = { ...edits };
+
+    if (edits.anchors && typeof edits.anchors === 'object') {
+        const next = {};
+        for (const [id, val] of Object.entries(edits.anchors)) {
+            if (live.has(id)) next[id] = val;
+            else changed = true;
+        }
+        out.anchors = next;
+    }
+    if (edits.overrides && typeof edits.overrides === 'object') {
+        const next = {};
+        for (const [id, val] of Object.entries(edits.overrides)) {
+            if (live.has(id)) next[id] = val;
+            else changed = true;
+        }
+        out.overrides = next;
+    }
+    if (Array.isArray(edits.manual)) {
+        const next = edits.manual.filter(u => {
+            if (!u?.afterMemId || live.has(u.afterMemId)) return true;
+            changed = true;
+            return false;
+        });
+        out.manual = next;
+    }
+    return { edits: changed ? out : edits, changed };
+}
+
+/**
+ * Parses user-pasted multi-line timeline text into `{ date, text }` entries.
+ * Supports `[date] text`, `date | text`, and plain/bulleted lines.
+ */
+export function parseSeedLines(rawText) {
+    const out = [];
+    for (const rawLine of String(rawText ?? '').split(/\r?\n/)) {
+        const line = rawLine.trim().replace(/^\s*(?:[-*•–—]|\d+[.)])\s*/, '').trim();
+        if (!line) continue;
+        let m;
+        if ((m = /^\[([^\]]{1,36})\]\s*(.+)$/.exec(line))) {
+            out.push({ date: m[1].trim(), text: safeSlice(m[2].trim(), 220) });
+        } else if ((m = /^([^|]{1,36})\s*\|\s*(.+)$/.exec(line))) {
+            out.push({ date: m[1].trim(), text: safeSlice(m[2].trim(), 220) });
+        } else {
+            out.push({ date: '', text: safeSlice(line, 220) });
+        }
+    }
+    return out;
+}
+
+/**
+ * Parses a timeline backfill answer: one `<time n="i">` block per arc or memory.
+ * @returns {Map<number, {elapsed:string, date:string, entry:string, closed:boolean}>}
+ */
+export function parseTimeBatch(raw) {
+    const out = new Map();
+    const re = /<time\s+n\s*=\s*["']?(\d+)["']?\s*>([\s\S]*?)(<\/time>|(?=<time\s)|$)/gi;
+    const text = String(raw ?? '');
+    for (let m; (m = re.exec(text));) {
+        if (!m[0]) { re.lastIndex++; continue; }
+        const n = Number(m[1]);
+        if (!n || out.has(n)) continue;
+        const { time } = takeTime(m[2]);
+        out.set(n, {
+            elapsed: time?.elapsed ?? '',
+            date: time?.date ?? '',
+            entry: time?.entry ?? '',
+            closed: !!m[3] || re.lastIndex < text.length,
+        });
+    }
+    return out;
+}

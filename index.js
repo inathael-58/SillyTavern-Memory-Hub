@@ -28,19 +28,20 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, applyLore, arcBounds, blockKind, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, parseCastBatch, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, blockKind, buildTimelinePrompt, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, DEFAULT_CALENDAR, foldTimeline, formatElapsed, formatTimelineLine, parseCastBatch, parseElapsed, parseSeedLines, parseTimeBatch, pruneTimelineEdits, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, shouldSkipReconcile, splitDays, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
-import { buildCastBackfillPrompt, allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
+import { buildCastBackfillPrompt, buildTimelineBackfillPrompt, allModules, BUILTIN_MODULES, buildArcPrompt, buildOverviewRule, buildPrompt, extraWords, modulesFromTags } from './modules.js';
 
 const MODULE = 'memory_hub';
 /** Source id: the main API, asked the way a chat turn is (preset, card, messages as turns). */
 const PRESET_SRC = 'main-preset';
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.6.0'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.7.0'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
+const KEY_TIMELINE = 'memory_hub_timeline';
 
 // ---------------------------------------------------------------- prompts
 
@@ -135,6 +136,11 @@ const DEFAULTS = Object.freeze({
     noCastBots: {},         // 'group:<id>' -> true: no cast registry (characters use the memhub-nocast card tag)
     castLoreBooks: {},      // bot key -> the lorebook "send to lorebook" last wrote to (':chat' = the chat's own lorebook)
     castPlayerAka: {},      // persona name -> other names the story gives the player's character (never in the registry)
+    timelineEnabled: true,  // Story Clock & append-only timeline (active only when the bot uses the `time` module)
+    timelineEvery: 0,       // 0 = auto (major milestones on any chunk), 1..20 = ask for a timeline line every N chunks
+    timelineBudget: 500,    // token budget for KEY_TIMELINE per turn
+    timelineDaysPerMonth: 30,
+    timelineDaysPerYear: 365,
     style: 'modules',       // modules | custom
     defaultModules: null,   // module ids for bots without a choice; null = relationship (solo) / ensemble+story (group)
     botModules: {},         // 'group:<id>' -> module ids (characters keep theirs as tags on the card)
@@ -789,6 +795,110 @@ async function selectCast(st, recent) {
     return out;
 }
 
+// ---------------------------------------------------------------- story clock & timeline (นาฬิกาเรื่อง & ไทม์ไลน์)
+
+const hasTimeModule = () => activeModules().some(m => m.id === 'time');
+/** Story Clock & Timeline activate only when the bot has the built-in `time` module active. */
+const timelineOn = () => !!settings().timelineEnabled && hasTimeModule();
+const timelineInPrompt = () => timelineOn() && !(settings().style === 'custom' && String(settings().prompt ?? '').trim());
+
+function timelineCalendar(st = state()) {
+    const s = settings();
+    return st?.timelineEdits?.calendar ?? {
+        daysPerMonth: Number(s.timelineDaysPerMonth) || DEFAULT_CALENDAR.daysPerMonth,
+        daysPerYear: Number(s.timelineDaysPerYear) || DEFAULT_CALENDAR.daysPerYear,
+    };
+}
+
+function effectiveTimelineEdits(st = state()) {
+    const base = st?.timelineEdits ?? {};
+    return {
+        ...base,
+        calendar: timelineCalendar(st),
+    };
+}
+
+function timelineEditsOf(st) {
+    st.timelineEdits ??= {};
+    return st.timelineEdits;
+}
+
+let timelineCache = { chatId: null, sig: '', folded: null };
+/** Memoized Story Clock & Timeline folded from memories + st.timelineEdits. */
+function timelineState(st = state()) {
+    if (!st) return null;
+    const s = settings();
+    const units = arcUnits(st);
+    const sig = `${s.timelineDaysPerMonth}:${s.timelineDaysPerYear}#${units.map(m => (m.time ? `${m.id}:${m.ts}:${m.time.elapsed}:${m.time.date}:${m.time.entry}` : m.id)).join(',')}#${JSON.stringify(st.timelineEdits ?? {})}`;
+    if (timelineCache.chatId === ctx().chatId && timelineCache.sig === sig) return timelineCache.folded;
+    const folded = foldTimeline(units, effectiveTimelineEdits(st));
+    timelineCache = { chatId: ctx().chatId, sig, folded };
+    return folded;
+}
+
+function timelineAskEntry(st, { start = -1, replaceId = null } = {}) {
+    const every = Number(settings().timelineEvery) || 0;
+    if (every <= 1) return true;
+    const units = arcUnits(st);
+    let idx = -1;
+    if (replaceId) idx = units.findIndex(m => m.id === replaceId);
+    if (idx < 0) idx = units.filter(m => m.source !== 'auto' || m.end < start).length;
+    return ((idx + 1) % every) === 0;
+}
+
+function timelineWindowText(priorUnits, count) {
+    const slice = priorUnits.slice(-Math.max(1, count));
+    if (!slice.length) return '';
+    return slice.map(m => {
+        const bullets = String(m.text ?? '').trim().split('\n').slice(0, 2).join(' ');
+        return `• ${m.title ? `${m.title}: ` : ''}${bullets}`;
+    }).join('\n');
+}
+
+function mergeTimelineEdits(st, from, idMap) {
+    if (!from || typeof from !== 'object') return;
+    const te = timelineEditsOf(st);
+    if (!te.calendar && from.calendar) te.calendar = copyOf(from.calendar);
+    const hasSeed = !!(te.seed && ((te.seed.years || te.seed.months || te.seed.days) || te.seed.startDate || te.seed.currentDate || te.seed.entries?.length));
+    if (!hasSeed && from.seed) te.seed = copyOf(from.seed);
+    if (from.anchors && typeof from.anchors === 'object') {
+        te.anchors ??= {};
+        for (const [oldId, val] of Object.entries(from.anchors)) {
+            const nid = idMap.get(oldId);
+            if (nid && !(nid in te.anchors)) te.anchors[nid] = copyOf(val);
+        }
+    }
+    if (from.overrides && typeof from.overrides === 'object') {
+        te.overrides ??= {};
+        for (const [oldId, val] of Object.entries(from.overrides)) {
+            const nid = idMap.get(oldId);
+            if (nid && !(nid in te.overrides)) te.overrides[nid] = copyOf(val);
+        }
+    }
+    if (Array.isArray(from.manual) && from.manual.length) {
+        te.manual ??= [];
+        const seen = new Set(te.manual.map(u => `${u.date ?? ''}|${u.text ?? ''}`));
+        for (const u of from.manual) {
+            if (!u?.text) continue;
+            const key = `${u.date ?? ''}|${u.text}`;
+            if (seen.has(key)) continue;
+            const mappedAfter = u.afterMemId ? (idMap.get(u.afterMemId) ?? null) : null;
+            if (u.afterMemId && !mappedAfter) continue;
+            te.manual.push({ ...copyOf(u), id: uid(), afterMemId: mappedAfter });
+            seen.add(key);
+        }
+    }
+}
+
+/** Compact Thai clock line for headers and topbar, or '' when inactive/empty. */
+function timelineClockLine(st = state()) {
+    if (!timelineOn() || !st) return '';
+    const folded = timelineState(st);
+    if (!folded?.hasData) return '';
+    const dur = formatElapsed(folded.totalDays, { lang: 'th', calendar: folded.calendar });
+    return `${dur}${folded.currentDate ? ` · ${folded.currentDate}` : ''}`;
+}
+
 /** This chat already has a story summary from somewhere else: do not send ours too. */
 function setWithOther(on) {
     const st = state();
@@ -848,8 +958,8 @@ function wordBudget({ boost, size } = {}) {
     const overview = s.overviewWords + extra.overview;
     // Thai runs 3-5 tokens a word and "thinking" models spend part of the budget
     // on reasoning; the limit only caps the answer, it costs nothing unused
-    // cast lines: a few per memory, ~200 words in a crowded scene
-    const response = Math.max(s.responseLength, Math.ceil((memory + (s.overviewEnabled ? overview : 0) + (castInPrompt() ? 200 : 0)) * 5 + 400));
+    // cast lines: a few per memory, ~200 words in a crowded scene; timeline adds ~40 words
+    const response = Math.max(s.responseLength, Math.ceil((memory + (s.overviewEnabled ? overview : 0) + (castInPrompt() ? 200 : 0) + (timelineInPrompt() ? 40 : 0)) * 5 + 400));
     // models cannot count Thai words, so the length is also given as a number of bullets
     const bullets = Math.min(Math.round(10 * Math.max(1, scale)), Math.max(4, Math.round(memory / 22)));
     // longer memories need a bigger recall budget to fit the same number of them
@@ -1061,7 +1171,7 @@ function transcript(start, end) {
 function fill(template, withOverview) {
     const w = wordBudget();
     const p = String(template)
-        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { cast: castInPrompt() }) : '')
+        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { cast: castInPrompt(), timeline: timelineInPrompt() }) : '')
         .replaceAll('{{overview_format}}', withOverview ? OVERVIEW_FORMAT : '')
         .replaceAll('{{overview_words}}', String(w.overview))
         .replaceAll('{{memory_words}}', String(w.memory))
@@ -1069,10 +1179,14 @@ function fill(template, withOverview) {
     return ctx().substituteParams(p);
 }
 
-function summaryTemplate() {
+function summaryTemplate({ askEntry = true } = {}) {
     const s = settings();
     if (s.style === 'custom' && String(s.prompt ?? '').trim()) return s.prompt;
-    return buildPrompt(activeModules(), { group: isGroup(), cast: castInPrompt() ? { self: castSelf(), userAka: playerAka() } : null });
+    return buildPrompt(activeModules(), {
+        group: isGroup(),
+        cast: castInPrompt() ? { self: castSelf(), userAka: playerAka() } : null,
+        timeline: timelineInPrompt() ? { askEntry, every: Number(s.timelineEvery) || 0 } : null,
+    });
 }
 
 /**
@@ -1106,13 +1220,28 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
         const known = castKnown(body);
         if (known) parts.push(known);
     }
+    const withTimeline = timelineInPrompt();
+    const askEntry = withTimeline ? timelineAskEntry(st, { start, replaceId }) : false;
+    if (withTimeline) {
+        const priorUnits = arcUnits(st).filter(m => m.id !== replaceId && (m.source !== 'auto' || m.end < start));
+        const priorFolded = foldTimeline(priorUnits, effectiveTimelineEdits(st));
+        if (priorFolded.hasData) {
+            const clk = `${formatElapsed(priorFolded.totalDays, { lang: 'en', calendar: priorFolded.calendar })} (Day ${priorFolded.dayNum})${priorFolded.currentDate ? ` · Current date: ${priorFolded.currentDate}` : ''}`;
+            parts.push(`CURRENT STORY CLOCK (reference only; report only NEW time passed in NEW MESSAGES):\n${clk}`);
+        }
+        const every = Number(s.timelineEvery) || 0;
+        if (every > 1 && askEntry && priorUnits.length) {
+            const win = timelineWindowText(priorUnits, every - 1);
+            if (win) parts.push(`TIMELINE WINDOW (earlier chunks since last timeline note — include key events in the timeline line):\n${win}`);
+        }
+    }
     // the preset route sends the messages as chat turns instead of this transcript;
     // hidden messages are not chat turns, so a range with any goes the plain way
     const hasHidden = ctx().chat.slice(start, end + 1).some(m => m?.is_system && isStory(m));
     const req = hasHidden ? null : { start, end, context: ctx().substituteParams(parts.join('\n\n')) };
     parts.push(`NEW MESSAGES (#${start}–#${end}):\n${body}`);
 
-    let system = fill(summaryTemplate(), withOverview);
+    let system = fill(summaryTemplate({ askEntry }), withOverview);
     if (gentle) system += `\n\n${GENTLE_RULE}`;
     const raw = await callModel(system, ctx().substituteParams(parts.join("\n\n")), wordBudget().response,
         out => !!parseSummary(out).text, out => isComplete(out, { overview: withOverview }), req);
@@ -1125,13 +1254,26 @@ async function summarizeOnce(start, end, { replaceId = null, updateOverview = tr
     // the memory's cast notes ([] = asked, nothing new): the registry is folded from them
     const cast = withCast ? { cast: castStamp(castKeep(parsed.cast, body)), where: parsed.where || undefined } : {};
     const cur = state();
+    let timeField = {};
+    if (withTimeline && parsed.time) {
+        const cal = timelineCalendar(cur);
+        const elapsedDays = parsed.time.elapsed ? parseElapsed(parsed.time.elapsed, cal) : 0;
+        timeField = {
+            time: {
+                elapsed: parsed.time.elapsed,
+                ...(elapsedDays != null ? { elapsedDays } : {}),
+                date: parsed.time.date,
+                entry: parsed.time.entry,
+            },
+        };
+    }
     let mem;
     if (replaceId) {
         mem = cur.memories.find(m => m.id === replaceId);
-        if (mem) Object.assign(mem, { title: parsed.title || mem.title, keys: keys.length ? keys : mem.keys, text: parsed.text, ts: Date.now(), truncated: partial || undefined, blocked: undefined, gentle: gentle || undefined, ...cast });
+        if (mem) Object.assign(mem, { title: parsed.title || mem.title, keys: keys.length ? keys : mem.keys, text: parsed.text, ts: Date.now(), truncated: partial || undefined, blocked: undefined, gentle: gentle || undefined, ...cast, ...timeField });
     }
     if (!mem) {
-        mem = { id: uid(), start, end, title: parsed.title || `#${start}–#${end}`, keys, text: parsed.text, pinned: false, source: 'auto', ts: Date.now(), ...(partial ? { truncated: true } : {}), ...(gentle ? { gentle: true } : {}), ...cast };
+        mem = { id: uid(), start, end, title: parsed.title || `#${start}–#${end}`, keys, text: parsed.text, pinned: false, source: 'auto', ts: Date.now(), ...(partial ? { truncated: true } : {}), ...(gentle ? { gentle: true } : {}), ...cast, ...timeField };
         cur.memories.push(mem);
         cur.memories.sort((a, b) => (a.start - b.start) || (a.ts - b.ts));
         cur.lastEnd = Math.max(cur.lastEnd, end);
@@ -1549,6 +1691,10 @@ function reconcile({ announce = false } = {}) {
         const kept = st.skips.filter(([, b]) => b <= len - 1);
         if (kept.length !== st.skips.length) { st.skips = kept; changed = true; }
     }
+    if (st.timelineEdits) {
+        const pruned = pruneTimelineEdits(st.timelineEdits, new Set(st.memories.map(m => m.id)));
+        if (pruned.changed) { st.timelineEdits = pruned.edits; changed = true; }
+    }
     // The newest memory was deleted: step back, so those messages are sent in
     // full again and the next summary picks them up.
     const tail = gapsOf(st).at(-1);
@@ -1670,7 +1816,7 @@ function fillArc(template, { min, max, withOverview }) {
         .replaceAll('{{arc_max}}', String(max))
         .replaceAll('{{arc_words}}', span(p.wordsFor, '–'))
         .replaceAll('{{arc_bullets}}', span(p.bulletsFor, '–'))
-        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { anchor: true, cast: castInPrompt() }) : '')
+        .replaceAll('{{overview_rule}}', withOverview ? buildOverviewRule(activeModules(), { anchor: true, cast: castInPrompt(), timeline: timelineInPrompt() }) : '')
         .replaceAll('{{overview_format}}', withOverview ? OVERVIEW_FORMAT : '')
         .replaceAll('{{overview_words}}', String(wordBudget().overview));
     return ctx().substituteParams(t);
@@ -1784,7 +1930,7 @@ async function anchorOverview() {
     if (st.arcs.length) parts.push(`EARLIER ARCS (story order):\n${await compactArcs(st.arcs)}`);
     if (after.length) parts.push(`MEMORIES (after the arcs, story order):\n${after.map(memoryBlock).join('\n')}`);
     const system = ctx().substituteParams(String(PROMPT_ANCHOR)
-        .replaceAll('{{overview_rule}}', buildOverviewRule(activeModules(), { anchor: true, cast: castInPrompt() }))
+        .replaceAll('{{overview_rule}}', buildOverviewRule(activeModules(), { anchor: true, cast: castInPrompt(), timeline: timelineInPrompt() }))
         .replaceAll('{{overview_words}}', String(wordBudget().overview)));
     const raw = await callModel(system, ctx().substituteParams(parts.join('\n\n')), wordBudget().response,
         out => !!parseSummary(out).overview, out => isComplete(out, { memory: false, overview: true }));
@@ -2106,6 +2252,7 @@ function clearPrompts() {
     c.setExtensionPrompt(KEY_OVERVIEW, '', 0, 0);
     c.setExtensionPrompt(KEY_RECALL, '', 0, 0);
     c.setExtensionPrompt(KEY_CAST, '', 0, 0);
+    c.setExtensionPrompt(KEY_TIMELINE, '', 0, 0);
 }
 
 function place(key, value, where, depth) {
@@ -2222,11 +2369,26 @@ function recallLines(st, picked, arcs) {
     const len = ctx().chat.length;
     const units = arcUnits(st);
     const at = new Map(units.map((m, i) => [m.id, i]));
+    const folded = timelineOn() ? timelineState(st) : null;
+    const storyTimeOf = memId => {
+        if (!folded?.hasData || !memId) return null;
+        const info = folded.byMem.get(memId);
+        if (!info) return null;
+        return { ...info, deltaDays: Math.max(0, folded.totalDays - info.totalDays), calendar: folded.calendar };
+    };
+    const arcStoryTime = a => {
+        if (!folded?.hasData || !Array.isArray(a.members)) return null;
+        for (let i = a.members.length - 1; i >= 0; i--) {
+            const stInfo = storyTimeOf(a.members[i]);
+            if (stInfo) return stInfo;
+        }
+        return null;
+    };
     const line = (m, tag) => `• ${tag ? `${tag} ` : ''}${m.title ? m.title + ': ' : ''}${String(m.text ?? '').trim()}`;
     return [
-        ...arcs.map(a => line(a, ageTag({ kind: 'arc', index: st.arcs.indexOf(a) + 1, total: st.arcs.length, start: a.start, end: a.end, chatLength: len, earlier: a.end < 0 }))),
+        ...arcs.map(a => line(a, ageTag({ kind: 'arc', index: st.arcs.indexOf(a) + 1, total: st.arcs.length, start: a.start, end: a.end, chatLength: len, earlier: a.end < 0, storyTime: arcStoryTime(a) }))),
         ...picked.map(m => line(m, at.has(m.id)
-            ? ageTag({ kind: 'memory', index: at.get(m.id) + 1, total: units.length, start: m.start, end: m.end, chatLength: len, earlier: m.source === 'carry' })
+            ? ageTag({ kind: 'memory', index: at.get(m.id) + 1, total: units.length, start: m.start, end: m.end, chatLength: len, earlier: m.source === 'carry', storyTime: storyTimeOf(m.id) })
             : '')),
     ].join('\n');
 }
@@ -2286,8 +2448,8 @@ async function intercept(chat, _contextSize, _abort, type) {
     if (type === 'quiet' && !s.foreignQuiet) return;
 
     // A chunk may be summarizing right now: let it land first, so this prompt
-    // already benefits from it. Arcs are not worth the wait.
-    if (busy && job?.kind !== 'arc' && job?.kind !== 'cast') await Promise.race([busy, wait(s.timeoutSec * 1000 * Math.max(1, activeSources().length))]);
+    // already benefits from it. Arcs, cast and timeline backfills are not worth the wait.
+    if (busy && job?.kind !== 'arc' && job?.kind !== 'cast' && job?.kind !== 'timeline') await Promise.race([busy, wait(s.timeoutSec * 1000 * Math.max(1, activeSources().length))]);
 
     const st = state();
     if (!st) return;
@@ -2329,6 +2491,29 @@ async function intercept(chat, _contextSize, _abort, type) {
     if (cast.text) place(KEY_CAST, cast.text, s.recallPosition, s.recallDepth);
     if (cast.aliases.length) query += `\n${cast.aliases.join(' ')}`;
 
+    // 3b. story clock & append-only timeline (active only when bot uses the `time` module)
+    let tlInfo = { text: '', tokens: 0, sentIds: [], sentCount: 0, totalCount: 0, omitted: 0, clockLine: '' };
+    if (timelineOn()) {
+        const folded = timelineState(st);
+        if (folded?.hasData) {
+            const costs = new Map();
+            for (const e of folded.entries) {
+                costs.set(e.id, await countTokens(formatTimelineLine(e)));
+            }
+            const tl = buildTimelinePrompt(folded, { query, tokenBudget: s.timelineBudget, costs });
+            if (tl.text) place(KEY_TIMELINE, tl.text, s.recallPosition, s.recallDepth);
+            tlInfo = {
+                text: tl.text,
+                tokens: tl.text ? await countTokens(tl.text) : 0,
+                sentIds: tl.sentIds,
+                sentCount: tl.sentIds.length,
+                totalCount: folded.entries.length,
+                omitted: tl.omitted,
+                clockLine: timelineClockLine(st),
+            };
+        }
+    }
+
     const { picked, arcs, arcSkipped, why, pinnedTokens, budget } = await selectRecall(st, query, { reunion: cast.reunion });
     let recallText = '';
     if (picked.length || arcs.length) {
@@ -2355,6 +2540,7 @@ async function intercept(chat, _contextSize, _abort, type) {
         // arcs that matched but did not fit their budget (shown in the library and "sent last")
         arcSkipped: arcSkipped.map(a => ({ ...a, why: why.get(a.id) ?? [] })),
         cast: { text: cast.text, tokens: cast.tokens, sent: cast.sent, skipped: cast.skipped, aliases: cast.aliases },
+        timeline: tlInfo,
     };
     if (lastInjection.trimmedTokens === null) {
         const li = lastInjection;
@@ -2426,8 +2612,9 @@ async function continueInNewChat() {
         chain: [...(old.chain ?? []), oldId],
         ...(old.off ? { off: true } : {}),
         ...(old.withOther ? { withOther: true, otherAsked: true } : {}),
-        // hand edits to the registry: the memories keep their ids, so they still point right
+        // hand edits to the registry & timeline: the memories keep their ids, so they still point right
         ...(old.castEdits ? { castEdits: old.castEdits } : {}),
+        ...(old.timelineEdits ? { timelineEdits: structuredClone(old.timelineEdits) } : {}),
         memories: old.memories.map(m => {
             const { overviewAfter: _drop, ...rest } = m;
             return {
@@ -2572,6 +2759,7 @@ function mergeForeign(other, id) {
     }).filter(a => a.members.length && String(a.text ?? '').trim());
     if (arcsIn.length) { st.arcs = [...arcsIn, ...st.arcs]; syncArcs(st); }
     if (other.castEdits) mergeCastEdits(st, other.castEdits, newId);
+    if (other.timelineEdits) mergeTimelineEdits(st, other.timelineEdits, newId);
     if (!st.overview.trim() && other.overview) { st.overview = other.overview; st.baseOverview = other.overview; }
     st.chain = [...new Set([...(other.chain ?? []), id, ...(st.chain ?? [])])];
     saveState();
@@ -2760,6 +2948,16 @@ async function buildExport({ withSource = false } = {}) {
     }
     const arcs = [];
     for (const a of st.arcs) arcs.push({ ...a, stats: { tokens: await countTokens(memoryBlock(a)), memories: a.members.length } });
+    const foldedTl = timelineState(st);
+    const timelineSummary = foldedTl?.hasData ? {
+        elapsed: foldedTl.elapsed,
+        totalDays: foldedTl.totalDays,
+        dayNum: foldedTl.dayNum,
+        startDate: foldedTl.startDate,
+        currentDate: foldedTl.currentDate,
+        calendar: foldedTl.calendar,
+        entries: foldedTl.entries,
+    } : null;
     return {
         format: 'memory-hub-export',
         version: VERSION,
@@ -2795,6 +2993,8 @@ async function buildExport({ withSource = false } = {}) {
             overviewTokens: await countTokens(st.overview),
         },
         overview: st.overview,
+        ...(st.timelineEdits ? { timelineEdits: copyOf(st.timelineEdits) } : {}),
+        ...(timelineSummary ? { timelineSummary } : {}),
         arcs,
         memories,
     };
@@ -2816,6 +3016,21 @@ function exportMarkdown(x) {
         x.overview || '_(ยังไม่มี)_',
         '',
     ];
+    if (x.timelineSummary) {
+        const ts = x.timelineSummary;
+        lines.push('## นาฬิกาเรื่องและไทม์ไลน์', '');
+        lines.push(`- เวลาที่ผ่านไป: ${formatElapsed(ts.totalDays, { lang: 'th', calendar: ts.calendar })} (วันที่ ${ts.dayNum})`);
+        if (ts.currentDate) lines.push(`- วันที่ในเรื่องปัจจุบัน: ${ts.currentDate}`);
+        if (ts.startDate) lines.push(`- เริ่มเรื่อง: ${ts.startDate}`);
+        if (ts.entries?.length) {
+            lines.push('');
+            for (const e of ts.entries) {
+                const tag = e.kind === 'seed' && e.atDays == null ? 'ก่อนเริ่มบันทึก' : `ปี ${e.yearNum} วันที่ ${e.dayNum}`;
+                lines.push(`- **[${tag}${e.date ? ` · ${e.date}` : ''}]** ${e.text}`);
+            }
+        }
+        lines.push('');
+    }
     if (x.arcs?.length) {
         const title = new Map(x.memories.map((m, i) => [m.id, i + 1]));
         lines.push(`## ภาค (${x.arcs.length})`, '');
@@ -3169,6 +3384,26 @@ function renderSettings() {
           ${numberRow('mh_castarchive', 'เก็บตัวประกอบเข้ากรุหลังไม่เห็น (ก้อน)', 'ตัวประกอบที่ไม่ได้ออกฉากนานเท่านี้ถูกซ่อนจากรายการและไม่ถูกส่งตามสถานที่ ยังถูกส่งเมื่อมีคนพูดถึงชื่อ 0 = ไม่เก็บ', 0, 200)}
           ${numberRow('mh_castbudget', 'งบโทเคนการ์ดตัวละคร', 'ต่อเทิร์น ไม่จำกัดจำนวนการ์ด ทุกตัวที่ถูกพูดถึงได้อย่างน้อยหนึ่งบรรทัดก่อน แล้วตัวที่ถูกพูดถึงในข้อความล่าสุดได้การ์ดเต็ม', 200, 8000)}
 
+          <h4>นาฬิกาเรื่อง &amp; ไทม์ไลน์</h4>
+          <small class="mh_hint">ทำงานเฉพาะบอทที่เปิดโมดูล “เวลาในเรื่อง” เท่านั้น — นับวัน/เดือน/ปีสะสมด้วยโค้ด (ไม่ให้ AI บวกเลขเอง) และจดไทม์ไลน์แบบต่อท้ายไม่ทับของเก่า ไม่เรียก API เพิ่ม</small>
+          <label class="checkbox_label"><input type="checkbox" id="mh_tl"> เปิดนาฬิกาเรื่องและไทม์ไลน์ (เมื่อใช้โมดูลเวลาในเรื่อง)</label>
+          <label class="mh_row" title="เลือกว่าจะให้ AI จดบรรทัดไทม์ไลน์อัตโนมัติเมื่อมีเหตุการณ์สำคัญ หรือจดทุก ๆ กี่ก้อนความจำ"><span>จังหวะจดไทม์ไลน์</span>
+            <select id="mh_tlevery" class="text_pole">
+              <option value="0">อัตโนมัติ (จุดสำคัญ)</option>
+              <option value="1">ทุกก้อนความจำ</option>
+              <option value="2">ทุก 2 ก้อน</option>
+              <option value="3">ทุก 3 ก้อน</option>
+              <option value="5">ทุก 5 ก้อน</option>
+              <option value="10">ทุก 10 ก้อน</option>
+            </select></label>
+          <small id="mh_tlevery_hint" class="mh_hint"></small>
+          ${numberRow('mh_tlbudget', 'งบโทเคนไทม์ไลน์ต่อเทิร์น', 'งบโทเคนสำหรับนาฬิกาเรื่องและรายการไทม์ไลน์ที่ส่งทุกเทิร์น (ปักหมุด → ล่าสุด → ดึงตามบริบท)', 100, 4000)}
+          <div class="mh_tl_calrow">
+            ${numberRow('mh_tldpm', 'วันต่อเดือน', 'จำนวนวันต่อ 1 เดือน (ค่าเริ่มต้น 30)', 1, 1000)}
+            ${numberRow('mh_tldpy', 'วันต่อปี', 'จำนวนวันต่อ 1 ปี (ค่าเริ่มต้น 365)', 1, 100000)}
+          </div>
+          <small class="mh_hint">ปรับได้สำหรับโลกแฟนตาซี/ปฏิทินพิเศษ (แก้เฉพาะแชทนี้ได้ในหน้าไทม์ไลน์)</small>
+
           <h4>API ที่ใช้สรุป (เรียงตามลำดับ ตัวแรกพังจะใช้ตัวถัดไป)</h4>
           <div id="mh_sources" class="mh_sources"></div>
           <div class="mh_btns"><div class="menu_button" id="mh_src_add"><i class="fa-solid fa-plus"></i> เพิ่ม API สำรอง</div></div>
@@ -3263,6 +3498,11 @@ function renderSettings() {
     bindCheck('#mh_castscene', 'castScene');
     bindNum('#mh_castarchive', 'castArchive', 0, 200);
     $('#mh_nocast_bot').on('change', function () { if (setBotNoCast(this.checked)) toast.info(this.checked ? `ไม่ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว` : `ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว`); refreshUi(); });
+    bindCheck('#mh_tl', 'timelineEnabled');
+    $('#mh_tlevery').val(String(s.timelineEvery)).on('change', function () { s.timelineEvery = clampInt(this.value, 0, 20, DEFAULTS.timelineEvery); saveSettings(); refreshUi(); });
+    bindNum('#mh_tlbudget', 'timelineBudget', 100, 4000);
+    bindNum('#mh_tldpm', 'timelineDaysPerMonth', 1, 1000);
+    bindNum('#mh_tldpy', 'timelineDaysPerYear', 1, 100000);
     bindNum('#mh_qdepth', 'queryDepth', 1, 20);
     bindNum('#mh_timeout', 'timeoutSec', 15, 600);
     bindNum('#mh_ovdepth', 'overviewDepth', 0, 50);
@@ -3492,6 +3732,15 @@ function refreshUi() {
     $('#mh_off_chat').prop({ checked: !!st?.off, disabled: !st });
     $('#mh_cast').prop('checked', !!s.castEnabled);
     $('#mh_nocast_bot').prop({ checked: !!st && botNoCast(), disabled: !st || !s.castEnabled });
+    $('#mh_tl').prop('checked', !!s.timelineEnabled);
+    $('#mh_tlevery').val(String(s.timelineEvery));
+    $('#mh_tlevery_hint').text(
+        s.timelineEvery <= 0
+            ? 'อัตโนมัติ: AI จดเฉพาะตอนมีเหตุการณ์สำคัญ จุดเปลี่ยน หรือข้ามเวลา · เกาะรอบสรุปเดิม ไม่เรียก API เพิ่ม'
+            : s.timelineEvery === 1
+                ? `ทุกก้อนความจำ ≈ ทุก ${s.chunkSize} ข้อความ · เกาะรอบสรุปเดิม ไม่เรียก API เพิ่ม`
+                : `ทุก ${s.timelineEvery} ก้อน ≈ ทุก ${s.timelineEvery * s.chunkSize} ข้อความ · เกาะรอบสรุปเดิม ไม่เรียก API เพิ่ม`,
+    );
     $('#mh_other_chat').prop({ checked: !!st?.withOther, disabled: !st });
     $('#mh_off_bot').prop({ checked: !!st && botOff(), disabled: !st });
     $('#mh_off_botname').text(st ? `(${botName()}${currentChar() ? ' · เป็นแท็ก memhub-off บนการ์ด' : ''})` : '');
@@ -3700,12 +3949,13 @@ async function showLastInjection() {
     const html = `<div class="mh_preview">
       <h3>สิ่งที่ Memory Hub ใส่ใน prompt ล่าสุด</h3>
       <p>ไม่ส่งข้อความที่สรุปแล้ว <b>${li.trimmed}</b> ข้อความ (${li.trimmedTokens === null ? 'กำลังนับโทเคน…' : `~${li.trimmedTokens} โทเคน`}) ·
-         เรื่องย่อ <b>${li.overviewTokens}</b> โทเคน · ความจำที่ดึง <b>${li.recallTokens}</b> โทเคน${li.cast?.text ? ` · การ์ดตัวละคร <b>${li.cast.tokens}</b> โทเคน` : ''}</p>
+         เรื่องย่อ <b>${li.overviewTokens}</b> โทเคน · ความจำที่ดึง <b>${li.recallTokens}</b> โทเคน${li.cast?.text ? ` · การ์ดตัวละคร <b>${li.cast.tokens}</b> โทเคน` : ''}${li.timeline?.text ? ` · ไทม์ไลน์ <b>${li.timeline.tokens}</b> โทเคน` : ''}</p>
       ${rows ? `<h4>ความจำและภาคที่ถูกเลือก (เหตุผล)</h4><ul>${rows}</ul>` : ''}
       ${castRows}
       ${li.overviewText ? `<h4>เรื่องย่อ</h4><pre>${esc(li.overviewText)}</pre>` : ''}
       ${li.recallText ? `<h4>ความจำ</h4><pre>${esc(li.recallText)}</pre>` : ''}
       ${li.cast?.text ? `<h4>การ์ดตัวละคร</h4><pre>${esc(li.cast.text)}</pre>` : ''}
+      ${li.timeline?.text ? `<h4>นาฬิกาเรื่อง &amp; ไทม์ไลน์</h4><pre>${esc(li.timeline.text)}</pre>` : ''}
     </div>`;
     await new Popup(html, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true }).show();
 }
@@ -4239,6 +4489,596 @@ async function openCast() {
     await new Popup(root, POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'ปิด' }).show();
 }
 
+// ---------------------------------------------------------------- story clock & timeline: backfill + manager UI
+
+const TL_BATCH = 10;
+const TL_PAGE = 60;
+
+const timelinePendingMemories = st => arcUnits(st).filter(m => !m.blocked && m.time == null);
+const timelinePendingArcs = st => (st?.arcs ?? []).filter(a => {
+    if (!String(a.text ?? '').trim() || !a.members?.length) return false;
+    return !a.members.some(id => st.memories.find(m => m.id === id)?.time != null);
+});
+
+async function timelineBackfillBatch(batch, { fromArcs = false } = {}) {
+    const chatId = ctx().chatId;
+    const label = fromArcs ? 'ARCS' : 'MEMORIES';
+    const promptBody = `${label}:\n${batch.map((x, i) => `[${i + 1}] ${x.title ? `${x.title}: ` : ''}${String(x.text ?? '').trim()}`).join('\n\n')}`;
+    const system = ctx().substituteParams(buildTimelineBackfillPrompt({ fromArcs }));
+    const max = Math.max(wordBudget().response, batch.length * 250 + 600);
+    const raw = await callModel(system, ctx().substituteParams(promptBody), max,
+        out => parseTimeBatch(out).size > 0,
+        out => { const r = parseTimeBatch(out); return r.size >= batch.length && [...r.values()].every(x => x.closed); },
+        null, { partialNote: 'รายการที่ AI ตอบไม่ทันจะถูกอ่านใหม่ในรอบถัดไป' });
+    if (ctx().chatId !== chatId) return 0;
+    const res = parseTimeBatch(raw);
+    const cur = state();
+    const cal = timelineCalendar(cur);
+    let n = 0;
+    batch.forEach((item, i) => {
+        const r = res.get(i + 1);
+        if (!r?.closed) return;
+        const elapsedDays = r.elapsed ? parseElapsed(r.elapsed, cal) : 0;
+        const timeObj = {
+            elapsed: r.elapsed,
+            ...(elapsedDays != null ? { elapsedDays } : {}),
+            date: r.date,
+            entry: r.entry,
+        };
+        if (fromArcs) {
+            const members = (item.members ?? []).map(id => cur.memories.find(x => x.id === id)).filter(Boolean);
+            if (!members.length) return;
+            const last = members[members.length - 1];
+            last.time = timeObj;
+            for (let j = 0; j < members.length - 1; j++) {
+                if (members[j].time == null) members[j].time = { elapsed: '0d', elapsedDays: 0, date: '', entry: '' };
+            }
+            n++;
+        } else {
+            const mem = cur.memories.find(x => x.id === item.id);
+            if (!mem || mem.time != null) return;
+            mem.time = timeObj;
+            n++;
+        }
+    });
+    saveState();
+    return n;
+}
+
+function runTimelineBackfill({ fromArcs = false } = {}) {
+    if (!timelineOn() || !timelineInPrompt()) {
+        toast.info(!hasTimeModule() ? 'บอทนี้ยังไม่ได้เปิดโมดูล “เวลาในเรื่อง”' : 'นาฬิกาเรื่องปิดอยู่หรือใช้ prompt เขียนเองทั้งหมด');
+        return Promise.resolve({ filled: 0, failed: false });
+    }
+    if (busy) {
+        queued++; renderTopbar();
+        return busy.then(() => { queued = Math.max(0, queued - 1); return runTimelineBackfill({ fromArcs }); });
+    }
+    const st0 = state();
+    if (!st0) return Promise.resolve({ filled: 0, failed: false });
+    cancelRequested = false;
+    const chatId = ctx().chatId;
+    const pendingList = () => (fromArcs ? timelinePendingArcs(state()) : timelinePendingMemories(state()));
+    const total = Math.ceil(pendingList().length / TL_BATCH);
+    busy = (async () => {
+        let filled = 0, failed = false, calls = 0;
+        const tried = new Set();
+        let progress = null;
+        job = { kind: 'timeline', label: 'สร้างไทม์ไลน์ย้อนหลัง', done: 0, total: Math.max(1, total) };
+        renderTopbar();
+        try {
+            for (let guard = 0; guard < 500; guard++) {
+                if (cancelRequested || ctx().chatId !== chatId) break;
+                const batch = pendingList().filter(x => !tried.has(x.id)).slice(0, TL_BATCH);
+                if (!batch.length) break;
+                for (const x of batch) tried.add(x.id);
+                job.total = Math.max(job.total, job.done + 1);
+                job.range = `${fromArcs ? 'ภาค' : 'ความจำ'} ${batch.length} รายการ`;
+                renderTopbar();
+                filled += await timelineBackfillBatch(batch, { fromArcs });
+                calls++;
+                job.done++;
+                if (!barPanel?.classList.contains('mh_open')) {
+                    if (progress) globalThis.toastr?.clear(progress);
+                    progress = toast.info(`สร้างไทม์ไลน์ย้อนหลัง ${job.done}/${job.total}…`, { timeOut: 0, extendedTimeOut: 0 });
+                }
+                refreshUi();
+            }
+        } catch (e) {
+            if (!e?.chatChanged) {
+                failed = true;
+                console.error(LOG, e);
+                lastJob = { ok: false, text: `สร้างไทม์ไลน์ย้อนหลังไม่สำเร็จ: ${errText(e)}`, at: Date.now() };
+                toast.err(`สร้างไทม์ไลน์ย้อนหลังไม่สำเร็จ (ที่ทำไปแล้วยังอยู่):\n${errText(e)}`, { timeOut: 15000 });
+            }
+        } finally {
+            if (progress) globalThis.toastr?.clear(progress);
+            busy = null;
+            job = null;
+            if (filled && !failed) lastJob = { ok: true, text: `สร้างไทม์ไลน์ย้อนหลัง ${filled} ${fromArcs ? 'ภาค' : 'ก้อน'}`, at: Date.now() };
+            refreshUi();
+        }
+        if (calls && !failed) {
+            toast.ok(`สร้างไทม์ไลน์ย้อนหลังแล้ว ${filled} ${fromArcs ? 'ภาค' : 'ก้อน'}`);
+        }
+        return { filled, failed };
+    })();
+    return busy;
+}
+
+const TL_FILTERS = [
+    ['all', 'ทั้งหมด'],
+    ['pinned', 'ปักหมุด'],
+    ['sent', 'ส่งในเทิร์นล่าสุด'],
+    ['custom', 'เพิ่มเอง / ตั้งต้น'],
+];
+
+async function openTimeline() {
+    const st0 = state();
+    if (!st0) return toast.warn('เปิดแชทก่อน');
+    const { Popup, POPUP_TYPE } = ctx();
+    const root = document.createElement('div');
+    root.className = 'mh_manager mh_tlmgr';
+    root.innerHTML = `
+      <h3><i class="fa-solid fa-clock"></i> นาฬิกาเรื่อง &amp; ไทม์ไลน์</h3>
+      <div class="mh_tl_notice"></div>
+      <div class="mh_tl_clock"></div>
+      <div class="mh_btns mh_tl_toolbar">
+        <div class="menu_button mh_tl_seed_btn"><i class="fa-solid fa-file-import"></i> ตั้งจุดตั้งต้น / วางของเดิม</div>
+        <div class="menu_button mh_tl_add_btn"><i class="fa-solid fa-plus"></i> เพิ่มเหตุการณ์</div>
+        <div class="menu_button mh_tl_backfill_btn mh_hidden"><i class="fa-solid fa-layer-group"></i> <span>สร้างจากความจำ/ภาคเดิม (ใช้ API)</span></div>
+      </div>
+      <div class="mh_tl_panel"></div>
+      <div class="mh_list_head mh_tl_controls">
+        <input class="text_pole mh_search" placeholder="ค้นหาเหตุการณ์หรือวันที่…">
+        <select class="text_pole mh_tl_filter">${TL_FILTERS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
+      </div>
+      <div class="mh_tl_hidden_bar"></div>
+      <div class="mh_list"></div>`;
+
+    const sentIds = new Set(lastInjection?.timeline?.sentIds ?? []);
+    let filterText = '';
+    let filterKind = 'all';
+    let shown = TL_PAGE;
+    let panelMode = ''; // '' | 'seed' | 'add'
+    let editingId = null;
+    let anchoringId = null;
+    const collapsedYears = new Set();
+    let initializedYears = false;
+
+    const noticeEl = root.querySelector('.mh_tl_notice');
+    const clockEl = root.querySelector('.mh_tl_clock');
+    const panelEl = root.querySelector('.mh_tl_panel');
+    const hiddenBarEl = root.querySelector('.mh_tl_hidden_bar');
+    const listEl = root.querySelector('.mh_list');
+    const bfBtn = root.querySelector('.mh_tl_backfill_btn');
+
+    const renderSeedForm = st => {
+        const te = st.timelineEdits ?? {};
+        const seed = te.seed ?? {};
+        const cal = timelineCalendar(st);
+        return `<div class="mh_card mh_tl_form">
+          <h4><i class="fa-solid fa-file-import"></i> ตั้งจุดตั้งต้น / วางไทม์ไลน์เดิม (ไม่เสีย API)</h4>
+          <small class="mh_hint">เหมาะกับแชทที่เล่นมาก่อนแล้ว: ระบุเวลาที่ผ่านไปก่อนเริ่มบันทึก และวางบรรทัดไทม์ไลน์เดิม (เช่น จาก As you command หรือโน้ต) รองรับรูปแบบ <code>[วันที่] ข้อความ</code> หรือ <code>วันที่ | ข้อความ</code></small>
+          <div class="mh_tl_grid3">
+            <label><span>ปีที่ผ่านไปแล้ว</span><input type="number" class="text_pole mh_tl_sy" min="0" max="9999" value="${Number(seed.years) || 0}"></label>
+            <label><span>เดือน</span><input type="number" class="text_pole mh_tl_sm" min="0" max="999" value="${Number(seed.months) || 0}"></label>
+            <label><span>วัน</span><input type="number" class="text_pole mh_tl_sd" min="0" max="9999" value="${Number(seed.days) || 0}"></label>
+          </div>
+          <div class="mh_tl_grid2">
+            <label><span>วันที่เริ่มเรื่อง (ไม่บังคับ)</span><input type="text" class="text_pole mh_tl_sstart" value="${esc(seed.startDate ?? '')}" placeholder="เช่น ปี 1 ฤดูใบไม้ผลิ"></label>
+            <label><span>วันที่ตอนจบช่วงตั้งต้น (ไม่บังคับ)</span><input type="text" class="text_pole mh_tl_scur" value="${esc(seed.currentDate ?? '')}" placeholder="เช่น ปี 2 ฤดูหนาว"></label>
+          </div>
+          <div class="mh_tl_grid2">
+            <label><span>ปฏิทินแชทนี้: วันต่อเดือน</span><input type="number" class="text_pole mh_tl_cdpm" min="1" max="1000" value="${cal.daysPerMonth}"></label>
+            <label><span>วันต่อปี</span><input type="number" class="text_pole mh_tl_cdpy" min="1" max="100000" value="${cal.daysPerYear}"></label>
+          </div>
+          <label><span>วางบรรทัดไทม์ไลน์เดิม (1 บรรทัดต่อเหตุการณ์)</span>
+            <textarea class="text_pole mh_tl_slines" rows="4" placeholder="- [ปี 1 ฤดูใบไม้ผลิ] เดินทางออกจากหมู่บ้าน&#10;- ปี 1 ฤดูร้อน | เข้าสำนักดาบ"></textarea>
+          </label>
+          <label class="checkbox_label"><input type="checkbox" class="mh_tl_sreplace"> แทนที่รายการตั้งต้นเดิมทั้งหมด (ถ้าไม่ติ๊ก จะต่อท้ายรายการตั้งต้นเดิม)</label>
+          <div class="mh_btns">
+            <div class="menu_button mh_tl_seed_save"><i class="fa-solid fa-check"></i> บันทึก</div>
+            <div class="menu_button mh_tl_panel_cancel"><i class="fa-solid fa-xmark"></i> ยกเลิก</div>
+          </div>
+        </div>`;
+    };
+
+    const renderAddForm = st => {
+        const units = arcUnits(st);
+        const opts = `<option value="">ท้ายไทม์ไลน์ (ล่าสุด)</option>`
+            + units.slice().reverse().slice(0, 60).map(m => {
+                const label = safeSlice(m.title || (m.end >= 0 ? `#${m.start}–#${m.end}` : 'ความจำ'), 26);
+                return `<option value="${esc(m.id)}">หลัง: ${esc(label)}</option>`;
+            }).join('');
+        return `<div class="mh_card mh_tl_form">
+          <h4><i class="fa-solid fa-plus"></i> เพิ่มเหตุการณ์ในไทม์ไลน์</h4>
+          <div class="mh_tl_grid2">
+            <label><span>วันที่/ช่วงเวลาในเรื่อง (ไม่บังคับ)</span><input type="text" class="text_pole mh_tl_adate" placeholder="เช่น ปี 2 ฤดูใบไม้ร่วง"></label>
+            <label><span>ตำแหน่ง</span><select class="text_pole mh_tl_aafter">${opts}</select></label>
+          </div>
+          <label><span>รายละเอียดเหตุการณ์ (1 ประโยคกระชับ)</span><input type="text" class="text_pole mh_tl_atext" placeholder="เช่น ทำสัญญาพันธมิตรกับตระกูลหลิน"></label>
+          <label class="checkbox_label"><input type="checkbox" class="mh_tl_apin"> ปักหมุด (ส่งทุกเทิร์น)</label>
+          <div class="mh_btns">
+            <div class="menu_button mh_tl_add_save"><i class="fa-solid fa-check"></i> เพิ่ม</div>
+            <div class="menu_button mh_tl_panel_cancel"><i class="fa-solid fa-xmark"></i> ยกเลิก</div>
+          </div>
+        </div>`;
+    };
+
+    const entryCardHtml = (e, folded) => {
+        const isSent = sentIds.has(e.id);
+        const tag = e.kind === 'seed' && e.atDays == null ? 'ก่อนเริ่มบันทึก' : `ปี ${e.yearNum} · วันที่ ${e.dayNum}`;
+        const srcTag = e.kind === 'seed' ? 'ตั้งต้น'
+            : e.kind === 'manual' ? 'เพิ่มเอง'
+                : (e.end >= 0 ? `#${e.start}–#${e.end}` : 'จากแชทก่อน');
+        const badges = [
+            `<span class="mh_tl_badge">${esc(tag)}</span>`,
+            e.date ? `<span class="mh_tl_date">${esc(e.date)}</span>` : '',
+            `<span class="mh_tl_src">${esc(srcTag)}</span>`,
+            e.pinned ? '<span class="mh_tl_tag"><i class="fa-solid fa-thumbtack"></i> ปักหมุด</span>' : '',
+            e.anchored ? '<span class="mh_tl_tag"><i class="fa-solid fa-anchor"></i> หมุดเวลา</span>' : '',
+            isSent ? '<span class="mh_tl_tag mh_tl_sent">ส่งในเทิร์นล่าสุด</span>' : '',
+        ].filter(Boolean).join(' ');
+
+        let body = `<div class="mh_tl_text">${esc(e.text)}</div>`;
+        if (editingId === e.id) {
+            body = `<div class="mh_tl_inline_edit">
+              <label><span>เหตุการณ์</span><input type="text" class="text_pole mh_tl_etext" value="${esc(e.text)}"></label>
+              <div class="mh_tl_grid2">
+                <label><span>วันที่ในเรื่อง</span><input type="text" class="text_pole mh_tl_edate" value="${esc(e.date ?? '')}"></label>
+                ${e.kind === 'auto' ? `<label><span>เวลาผ่านไปในก้อนนี้ (วัน)</span><input type="number" step="0.25" min="0" class="text_pole mh_tl_edelta" value="${Number(e.deltaDays) || 0}"></label>` : '<div></div>'}
+              </div>
+              <div class="mh_btns">
+                <div class="menu_button mh_tl_edit_save"><i class="fa-solid fa-check"></i> บันทึก</div>
+                <div class="menu_button mh_tl_edit_cancel"><i class="fa-solid fa-xmark"></i> ยกเลิก</div>
+              </div>
+            </div>`;
+        } else if (anchoringId === e.id && e.kind === 'auto') {
+            const sp = splitDays(e.atDays ?? 0, folded.calendar);
+            body += `<div class="mh_tl_inline_edit">
+              <small class="mh_hint">ตั้งเวลาสะสม ณ ก้อนนี้ใหม่เพื่อแก้เวลาคลาดเคลื่อน (ไม่กระทบรายการก่อนหน้า ก้อนถัดไปจะบวกต่อจากจุดนี้)</small>
+              <div class="mh_tl_grid3">
+                <label><span>ปีสะสม</span><input type="number" min="0" max="9999" class="text_pole mh_tl_ay" value="${sp.years}"></label>
+                <label><span>เดือน</span><input type="number" min="0" max="999" class="text_pole mh_tl_am" value="${sp.months}"></label>
+                <label><span>วัน</span><input type="number" min="0" max="9999" class="text_pole mh_tl_ad" value="${sp.days}"></label>
+              </div>
+              <label><span>วันที่ในเรื่อง ณ จุดนี้ (ไม่บังคับ)</span><input type="text" class="text_pole mh_tl_adate_anc" value="${esc(e.date ?? '')}"></label>
+              <div class="mh_btns">
+                <div class="menu_button mh_tl_anc_save"><i class="fa-solid fa-check"></i> บันทึก</div>
+                ${e.anchored ? '<div class="menu_button mh_tl_anc_clear"><i class="fa-solid fa-rotate-left"></i> ล้างหมุดเวลา</div>' : ''}
+                <div class="menu_button mh_tl_anc_cancel"><i class="fa-solid fa-xmark"></i> ยกเลิก</div>
+              </div>
+            </div>`;
+        }
+
+        return `<div class="mh_card mh_tl_item${e.pinned ? ' mh_pinned' : ''}" data-id="${esc(e.id)}" data-kind="${esc(e.kind)}">
+          <div class="mh_tl_head">
+            <div class="mh_tl_meta">${badges}</div>
+            <div class="mh_tl_actions">
+              <i class="fa-solid fa-thumbtack mh_icon mh_tl_pin${e.pinned ? ' mh_on' : ''}" title="${e.pinned ? 'เอาหมุดออก' : 'ปักหมุด'}"></i>
+              <i class="fa-solid fa-pen mh_icon mh_tl_edit" title="แก้ไข"></i>
+              ${e.kind === 'auto' ? `<i class="fa-solid fa-anchor mh_icon mh_tl_anchor${e.anchored ? ' mh_on' : ''}" title="ตั้งหมุดเวลา ณ จุดนี้"></i>` : ''}
+              <i class="fa-solid fa-trash mh_icon mh_tl_del" title="${e.kind === 'auto' ? 'ซ่อน' : 'ลบ'}"></i>
+            </div>
+          </div>
+          ${body}
+        </div>`;
+    };
+
+    const draw = () => {
+        const st = state();
+        if (!st) return;
+        const hasMod = hasTimeModule();
+        const enabled = !!settings().timelineEnabled;
+        const inPrompt = timelineInPrompt();
+
+        const notices = [];
+        if (!hasMod) {
+            notices.push(`<div class="mh_bad mh_tl_offbox">
+              <div><i class="fa-solid fa-circle-info"></i> บอทนี้ยังไม่ได้เปิดโมดูล “เวลาในเรื่อง”</div>
+              <div class="menu_button mh_tl_enable_mod"><i class="fa-solid fa-plus"></i> เปิดโมดูลเวลาในเรื่องให้บอทนี้</div>
+            </div>`);
+        } else if (!enabled) {
+            notices.push(`<div class="mh_bad mh_tl_offbox">
+              <div><i class="fa-solid fa-circle-info"></i> นาฬิกาเรื่องและไทม์ไลน์ปิดอยู่ในการตั้งค่า</div>
+              <div class="menu_button mh_tl_enable_global"><i class="fa-solid fa-power-off"></i> เปิดใช้งาน</div>
+            </div>`);
+        } else if (!inPrompt) {
+            notices.push('<div class="mh_bad"><i class="fa-solid fa-circle-info"></i> ใช้ prompt ที่เขียนเองทั้งหมด จึงไม่มีการจดเวลาเพิ่มอัตโนมัติ (ยังดูและเพิ่มรายการเองได้)</div>');
+        }
+        noticeEl.innerHTML = notices.join('');
+
+        const folded = timelineState(st);
+        const cal = folded.calendar;
+        const customCal = cal.daysPerMonth !== DEFAULT_CALENDAR.daysPerMonth || cal.daysPerYear !== DEFAULT_CALENDAR.daysPerYear;
+        clockEl.innerHTML = `<div class="mh_card mh_tl_summary">
+          <div class="mh_tl_clock_main">
+            <div><span class="mh_tp_dim">เวลาที่ผ่านไปตั้งแต่เริ่มเรื่อง:</span> <b>${esc(formatElapsed(folded.totalDays, { lang: 'th', calendar: cal }))}</b> <span class="mh_tp_dim">(วันที่ ${folded.dayNum})</span></div>
+            <div><span class="mh_tp_dim">วันที่/ช่วงเวลาในเรื่องปัจจุบัน:</span> <b>${esc(folded.currentDate || 'ยังไม่ระบุ')}</b>${folded.startDate ? ` <span class="mh_tp_dim">· เริ่ม: ${esc(folded.startDate)}</span>` : ''}</div>
+            ${customCal ? `<div class="mh_tp_dim">ปฏิทิน: ${cal.daysPerMonth} วัน/เดือน · ${cal.daysPerYear} วัน/ปี</div>` : ''}
+          </div>
+        </div>`;
+
+        const pendM = timelinePendingMemories(st).length;
+        const pendA = timelinePendingArcs(st).length;
+        const canBf = hasMod && enabled && inPrompt && (pendM > 0 || pendA > 0);
+        bfBtn.classList.toggle('mh_hidden', !canBf);
+        if (canBf) {
+            const calls = pendA > 0 ? Math.ceil(pendA / TL_BATCH) : Math.ceil(pendM / TL_BATCH);
+            bfBtn.querySelector('span').textContent = `สร้างจากความจำ/ภาคเดิม (~${calls} ครั้ง)`;
+        }
+
+        panelEl.innerHTML = panelMode === 'seed' ? renderSeedForm(st) : panelMode === 'add' ? renderAddForm(st) : '';
+
+        const hiddenAuto = Object.entries(st.timelineEdits?.overrides ?? {}).filter(([, v]) => v?.hidden).length;
+        hiddenBarEl.innerHTML = hiddenAuto
+            ? `<div class="mh_tp_dim mh_tl_hidden_note">มีเหตุการณ์ที่ซ่อนไว้ ${hiddenAuto} รายการ <a href="#" class="mh_tl_unhide_all">คืนค่าทั้งหมด</a></div>`
+            : '';
+
+        const q = filterText.trim().toLowerCase();
+        const filtered = folded.entries.filter(e => {
+            if (filterKind === 'pinned' && !e.pinned) return false;
+            if (filterKind === 'sent' && !sentIds.has(e.id)) return false;
+            if (filterKind === 'custom' && e.kind === 'auto') return false;
+            if (q && !`${e.date ?? ''} ${e.text ?? ''}`.toLowerCase().includes(q)) return false;
+            return true;
+        });
+
+        if (!filtered.length) {
+            listEl.innerHTML = `<div class="mh_empty">${
+                q || filterKind !== 'all'
+                    ? 'ไม่พบเหตุการณ์ที่ตรงกับเงื่อนไข'
+                    : hasMod
+                        ? 'ยังไม่มีข้อมูลไทม์ไลน์ — คุยต่อเพื่อให้ระบบจดอัตโนมัติในรอบสรุปถัดไป หรือกด “ตั้งจุดตั้งต้น / วางของเดิม” เพื่อนำเข้าข้อมูลเดิมโดยไม่เสีย API'
+                        : 'เปิดโมดูล “เวลาในเรื่อง” ด้านบนเพื่อเริ่มเก็บนาฬิกาเรื่องและไทม์ไลน์อัตโนมัติ'
+            }</div>`;
+            return;
+        }
+
+        // Group by yearNum (newest year on top; seed/year 0 at bottom)
+        const groups = new Map();
+        for (const e of filtered) {
+            const y = e.yearNum || 0;
+            if (!groups.has(y)) groups.set(y, []);
+            groups.get(y).push(e);
+        }
+        const yearsDesc = [...groups.keys()].sort((a, b) => b - a);
+        if (!initializedYears) {
+            initializedYears = true;
+            yearsDesc.slice(1).forEach(y => collapsedYears.add(y));
+        }
+
+        let remaining = shown;
+        const blocks = [];
+        for (const y of yearsDesc) {
+            const arr = groups.get(y);
+            const label = y === 0 ? `ก่อนเริ่มบันทึก (${arr.length} เหตุการณ์)` : `ปีที่ ${y} (${arr.length} เหตุการณ์)`;
+            const isCollapsed = collapsedYears.has(y) && !q;
+            const take = isCollapsed ? [] : arr.slice(0, Math.max(0, remaining));
+            if (!isCollapsed) remaining -= take.length;
+            blocks.push(`<div class="mh_tl_year" data-year="${y}">
+              <div class="mh_tl_year_head" role="button" tabindex="0">
+                <i class="fa-solid fa-chevron-${isCollapsed ? 'right' : 'down'}"></i>
+                <b>${esc(label)}</b>
+              </div>
+              ${isCollapsed ? '' : `<div class="mh_tl_year_body">${take.map(e => entryCardHtml(e, folded)).join('')}</div>`}
+            </div>`);
+        }
+        const visibleCount = filtered.length - Math.max(0, remaining === 0 ? filtered.filter(e => !collapsedYears.has(e.yearNum || 0)).length - shown : 0);
+        const totalOpen = filtered.filter(e => q || !collapsedYears.has(e.yearNum || 0)).length;
+        listEl.innerHTML = blocks.join('')
+            + (totalOpen > shown ? `<div class="menu_button mh_more">แสดงเพิ่มอีก ${Math.min(TL_PAGE, totalOpen - shown)} (เหลือ ${totalOpen - shown})</div>` : '');
+        void visibleCount;
+    };
+
+    draw();
+    root.querySelector('.mh_search').addEventListener('input', e => { filterText = e.target.value; shown = TL_PAGE; draw(); });
+    root.querySelector('.mh_tl_filter').addEventListener('change', e => { filterKind = e.target.value; shown = TL_PAGE; draw(); });
+
+    root.addEventListener('click', async e => {
+        const t = e.target;
+        if (!(t instanceof Element)) return;
+        const st = state();
+        if (!st) return;
+
+        if (t.closest('.mh_tl_enable_mod')) {
+            if (setBotModules([...resolveModules().ids, 'time'])) { refreshUi(); draw(); }
+            return;
+        }
+        if (t.closest('.mh_tl_enable_global')) {
+            settings().timelineEnabled = true; saveSettings(); refreshUi(); draw();
+            return;
+        }
+        if (t.closest('.mh_tl_seed_btn')) {
+            panelMode = panelMode === 'seed' ? '' : 'seed';
+            draw();
+            return;
+        }
+        if (t.closest('.mh_tl_add_btn')) {
+            panelMode = panelMode === 'add' ? '' : 'add';
+            draw();
+            return;
+        }
+        if (t.closest('.mh_tl_panel_cancel')) {
+            panelMode = '';
+            draw();
+            return;
+        }
+        if (t.closest('.mh_tl_seed_save')) {
+            const te = timelineEditsOf(st);
+            const dpm = clampInt(panelEl.querySelector('.mh_tl_cdpm')?.value, 1, 1000, DEFAULT_CALENDAR.daysPerMonth);
+            const dpy = clampInt(panelEl.querySelector('.mh_tl_cdpy')?.value, dpm, 100000, DEFAULT_CALENDAR.daysPerYear);
+            te.calendar = { daysPerMonth: dpm, daysPerYear: dpy };
+            const prevEntries = Array.isArray(te.seed?.entries) ? te.seed.entries : [];
+            const rawLines = panelEl.querySelector('.mh_tl_slines')?.value ?? '';
+            const replace = !!panelEl.querySelector('.mh_tl_sreplace')?.checked;
+            const parsedLines = parseSeedLines(rawLines).map(x => ({ id: uid(), date: x.date, text: x.text, pinned: false }));
+            te.seed = {
+                years: clampInt(panelEl.querySelector('.mh_tl_sy')?.value, 0, 9999, 0),
+                months: clampInt(panelEl.querySelector('.mh_tl_sm')?.value, 0, 999, 0),
+                days: clampInt(panelEl.querySelector('.mh_tl_sd')?.value, 0, 9999, 0),
+                startDate: String(panelEl.querySelector('.mh_tl_sstart')?.value ?? '').trim(),
+                currentDate: String(panelEl.querySelector('.mh_tl_scur')?.value ?? '').trim(),
+                entries: replace ? parsedLines : [...prevEntries, ...parsedLines],
+            };
+            panelMode = '';
+            saveState(); refreshUi(); draw();
+            toast.ok('บันทึกจุดตั้งต้นไทม์ไลน์แล้ว');
+            return;
+        }
+        if (t.closest('.mh_tl_add_save')) {
+            const text = String(panelEl.querySelector('.mh_tl_atext')?.value ?? '').trim();
+            if (!text) return toast.warn('กรุณาใส่รายละเอียดเหตุการณ์');
+            const te = timelineEditsOf(st);
+            te.manual ??= [];
+            te.manual.push({
+                id: uid(),
+                afterMemId: panelEl.querySelector('.mh_tl_aafter')?.value || null,
+                date: String(panelEl.querySelector('.mh_tl_adate')?.value ?? '').trim(),
+                text: safeSlice(text, 220),
+                pinned: !!panelEl.querySelector('.mh_tl_apin')?.checked,
+            });
+            panelMode = '';
+            saveState(); refreshUi(); draw();
+            toast.ok('เพิ่มเหตุการณ์ในไทม์ไลน์แล้ว');
+            return;
+        }
+        if (t.closest('.mh_tl_backfill_btn')) {
+            const pendA = timelinePendingArcs(st).length;
+            const pendM = timelinePendingMemories(st).length;
+            if (!pendA && !pendM) return;
+            const box = document.createElement('div');
+            box.className = 'mh_carry';
+            const arcCalls = Math.ceil(pendA / TL_BATCH);
+            const memCalls = Math.ceil(pendM / TL_BATCH);
+            box.innerHTML = `
+              <h3>สร้างไทม์ไลน์จากข้อมูลเดิม (ใช้ API)</h3>
+              <p>ระบบจะอ่านข้อมูลเก่าชุดละ ${TL_BATCH} รายการเพื่อเก็บเวลาที่ผ่านไปและเหตุการณ์สำคัญ (ไม่แก้ความจำเดิม)</p>
+              ${pendA > 0 ? `<label class="checkbox_label"><input type="radio" name="mh_tl_bf_src" value="arcs" checked> จากภาค (${pendA} ภาค · เรียก API ประมาณ ${arcCalls} ครั้ง — แนะนำ ประหยัดกว่า)</label>` : ''}
+              ${pendM > 0 ? `<label class="checkbox_label"><input type="radio" name="mh_tl_bf_src" value="mems" ${pendA > 0 ? '' : 'checked'}> จากความจำรายก้อน (${pendM} ก้อน · เรียก API ประมาณ ${memCalls} ครั้ง)</label>` : ''}
+              <small>ถ้าไม่อยากเสีย API สามารถใช้ปุ่ม “ตั้งจุดตั้งต้น / วางของเดิม” แทนได้</small>`;
+            const ok = await ctx().callGenericPopup(box, POPUP_TYPE.CONFIRM, '', { okButton: 'เริ่มสร้าง', cancelButton: 'ยกเลิก' });
+            if (!ok) return;
+            const src = box.querySelector('input[name="mh_tl_bf_src"]:checked')?.value === 'arcs';
+            bfBtn.classList.add('disabled');
+            try { await runTimelineBackfill({ fromArcs: src }); } finally { bfBtn.classList.remove('disabled'); }
+            draw();
+            return;
+        }
+        if (t.closest('.mh_tl_unhide_all')) {
+            e.preventDefault();
+            const ovs = st.timelineEdits?.overrides ?? {};
+            for (const v of Object.values(ovs)) if (v) delete v.hidden;
+            saveState(); refreshUi(); draw();
+            return;
+        }
+        if (t.closest('.mh_more')) { shown += TL_PAGE; draw(); return; }
+        const yh = t.closest('.mh_tl_year_head');
+        if (yh) {
+            const y = Number(yh.closest('.mh_tl_year')?.dataset.year);
+            if (collapsedYears.has(y)) collapsedYears.delete(y); else collapsedYears.add(y);
+            draw();
+            return;
+        }
+
+        const itemEl = t.closest('.mh_tl_item');
+        if (!itemEl) return;
+        const id = itemEl.dataset.id;
+        const kind = itemEl.dataset.kind;
+        const te = timelineEditsOf(st);
+
+        if (t.closest('.mh_tl_pin')) {
+            if (kind === 'auto') {
+                te.overrides ??= {};
+                te.overrides[id] = { ...(te.overrides[id] ?? {}), pinned: !te.overrides[id]?.pinned };
+            } else if (kind === 'manual') {
+                const u = (te.manual ?? []).find(x => x.id === id);
+                if (u) u.pinned = !u.pinned;
+            } else if (kind === 'seed') {
+                const u = (te.seed?.entries ?? []).find(x => x.id === id);
+                if (u) u.pinned = !u.pinned;
+            }
+            saveState(); refreshUi(); draw();
+            return;
+        }
+        if (t.closest('.mh_tl_edit')) {
+            editingId = editingId === id ? null : id;
+            anchoringId = null;
+            draw();
+            return;
+        }
+        if (t.closest('.mh_tl_edit_cancel')) { editingId = null; draw(); return; }
+        if (t.closest('.mh_tl_edit_save')) {
+            const text = String(itemEl.querySelector('.mh_tl_etext')?.value ?? '').trim();
+            const date = String(itemEl.querySelector('.mh_tl_edate')?.value ?? '').trim();
+            if (kind === 'auto') {
+                const delta = Number(itemEl.querySelector('.mh_tl_edelta')?.value);
+                te.overrides ??= {};
+                te.overrides[id] = {
+                    ...(te.overrides[id] ?? {}),
+                    text: safeSlice(text, 220),
+                    ...(date ? { date: safeSlice(date, 120) } : {}),
+                    ...(Number.isFinite(delta) && delta >= 0 ? { elapsedDays: delta } : {}),
+                };
+            } else if (kind === 'manual') {
+                const u = (te.manual ?? []).find(x => x.id === id);
+                if (u) { u.text = safeSlice(text, 220); u.date = safeSlice(date, 120); }
+            } else if (kind === 'seed') {
+                const u = (te.seed?.entries ?? []).find(x => x.id === id);
+                if (u) { u.text = safeSlice(text, 220); u.date = safeSlice(date, 120); }
+            }
+            editingId = null;
+            saveState(); refreshUi(); draw();
+            return;
+        }
+        if (t.closest('.mh_tl_anchor') && kind === 'auto') {
+            anchoringId = anchoringId === id ? null : id;
+            editingId = null;
+            draw();
+            return;
+        }
+        if (t.closest('.mh_tl_anc_cancel')) { anchoringId = null; draw(); return; }
+        if (t.closest('.mh_tl_anc_clear') && kind === 'auto') {
+            if (te.anchors) delete te.anchors[id];
+            anchoringId = null;
+            saveState(); refreshUi(); draw();
+            toast.ok('ล้างหมุดเวลาแล้ว');
+            return;
+        }
+        if (t.closest('.mh_tl_anc_save') && kind === 'auto') {
+            const cal = timelineCalendar(st);
+            const ay = clampInt(itemEl.querySelector('.mh_tl_ay')?.value, 0, 9999, 0);
+            const am = clampInt(itemEl.querySelector('.mh_tl_am')?.value, 0, 999, 0);
+            const ad = clampInt(itemEl.querySelector('.mh_tl_ad')?.value, 0, 9999, 0);
+            const adate = String(itemEl.querySelector('.mh_tl_adate_anc')?.value ?? '').trim();
+            te.anchors ??= {};
+            te.anchors[id] = {
+                totalDays: ay * cal.daysPerYear + am * cal.daysPerMonth + ad,
+                ...(adate ? { date: safeSlice(adate, 120) } : {}),
+            };
+            anchoringId = null;
+            saveState(); refreshUi(); draw();
+            toast.ok('ตั้งหมุดเวลาสะสมแล้ว');
+            return;
+        }
+        if (t.closest('.mh_tl_del')) {
+            if (kind === 'auto') {
+                te.overrides ??= {};
+                te.overrides[id] = { ...(te.overrides[id] ?? {}), hidden: true };
+                toast.info('ซ่อนเหตุการณ์นี้แล้ว (กด “คืนค่าทั้งหมด” ด้านบนเพื่อนำกลับมาได้)');
+            } else if (kind === 'manual') {
+                te.manual = (te.manual ?? []).filter(x => x.id !== id);
+            } else if (kind === 'seed' && te.seed?.entries) {
+                te.seed.entries = te.seed.entries.filter(x => x.id !== id);
+            }
+            saveState(); refreshUi(); draw();
+        }
+    });
+
+    await new Popup(root, POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'ปิด' }).show();
+}
+
 // ---------------------------------------------------------------- memory manager
 
 let managerEl = null;
@@ -4255,7 +5095,9 @@ function renderManagerHeader() {
     const held = new Set(st.arcs.flatMap(a => a.members));
     const loose = arcUnits(st).filter(m => !held.has(m.id)).length;
     const arcLine = st.arcs.length ? ` · <b>${st.arcs.length}</b> ภาค (ยังไม่เข้าภาค ${loose} ก้อน)` : '';
+    const clock = timelineClockLine(st);
     el.innerHTML = `ความจำ <b>${st.memories.length}</b> ก้อน${carried ? ` (จากแชทก่อน ${carried})` : ''}${imported ? ` (นำเข้า ${imported})` : ''}${arcLine} · สรุปแล้วถึง #${st.lastEnd} จาก ${len} ข้อความ${busy ? ' · <i class="fa-solid fa-spinner mh_spin"></i> กำลังทำงาน <a href="#" class="mh_cancel">หยุด</a>' : ''}`
+        + (clock ? `<div class="mh_tl_hdr"><i class="fa-solid fa-clock"></i> เวลาในเรื่อง: <b>${esc(clock)}</b></div>` : '')
         + (gaps.length ? `<div class="mh_bad"><i class="fa-solid fa-triangle-exclamation"></i> ${esc(gapWarning(gaps))} <a href="#" class="mh_gap_fill">สรุปช่วงนี้</a> · <a href="#" class="mh_gap_skip">ไม่ต้องจำ</a></div>` : '');
     el.querySelector('.mh_gap_fill')?.addEventListener('click', async e => { e.preventDefault(); await chooseRangeDialog(); renderManagerList(); renderManagerHeader(); });
     el.querySelector('.mh_gap_skip')?.addEventListener('click', async e => { e.preventDefault(); await skipGaps(); renderManagerHeader(); });
@@ -4452,6 +5294,7 @@ async function openManager() {
         <div class="menu_button mh_do_optimize"><i class="fa-solid fa-broom"></i> จัดระเบียบที่นำเข้า (AI)</div>
         <div class="menu_button mh_do_arcs" title="รวมความจำที่ยังไม่เข้าภาคเป็นภาค (ต้องมีอย่างน้อยครึ่งภาค) และสร้างภาคที่ค้างใหม่"><i class="fa-solid fa-layer-group"></i> รวมเป็นภาค</div>
         <div class="menu_button mh_do_cast" title="ทะเบียนตัวละคร: ใครเป็นใคร ตอนนี้เป็นยังไง สร้างจากความจำ"><i class="fa-solid fa-users"></i> ตัวละคร</div>
+        <div class="menu_button mh_do_timeline" title="นาฬิกาเรื่องและไทม์ไลน์แบบต่อท้าย"><i class="fa-solid fa-clock"></i> ไทม์ไลน์</div>
         <div class="menu_button mh_do_rebuild"><i class="fa-solid fa-book-open"></i> สร้างเรื่องย่อใหม่</div>
         <div class="menu_button mh_do_carry"><i class="fa-solid fa-forward"></i> เริ่มแชทใหม่ต่อเรื่อง</div>
         <div class="menu_button mh_do_export"><i class="fa-solid fa-file-export"></i> ส่งออก</div>
@@ -4570,12 +5413,13 @@ async function openManager() {
         }
         if (t.closest('.mh_do_export')) { await exportDialog(); return; }
         if (t.closest('.mh_do_cast')) { await openCast(); return; }
+        if (t.closest('.mh_do_timeline')) { await openTimeline(); return; }
         if (t.closest('.mh_do_carry')) { await popup?.completeCancelled(); await continueInNewChat(); return; }
         if (t.closest('.mh_do_reset')) {
             const ok = await ctx().callGenericPopup('ลบความจำ ภาค และเรื่องย่อทั้งหมดของแชทนี้? (ข้อความในแชทไม่ถูกลบ ข้อความเก่าจะกลับไปถูกส่งแบบเต็มจนกว่าจะสรุปใหม่)', ctx().POPUP_TYPE.CONFIRM);
             if (!ok) return;
             const cur = state();
-            cur.memories = []; cur.arcs = []; cur.overview = ''; cur.lastEnd = -1; delete cur.skips; delete cur.baseOverview; delete cur.chain; delete cur.arcSnooze;
+            cur.memories = []; cur.arcs = []; cur.overview = ''; cur.lastEnd = -1; delete cur.skips; delete cur.baseOverview; delete cur.chain; delete cur.arcSnooze; delete cur.timelineEdits;
             saveState();
             syncOverview(); renderManagerList(); refreshUi();
             return;
@@ -4773,6 +5617,7 @@ async function onHubClick(e, el) {
     else if (a === 'off-bot') toggleOff('bot', !botOff());
     else if (a === 'other-chat') setWithOther(!state()?.withOther);
     else if (a === 'cast') await openCast();
+    else if (a === 'timeline') await openTimeline();
     else if (a === 'cast-on') { settings().castEnabled = true; saveSettings(); toast.info('เปิดทะเบียนตัวละครแล้ว'); refreshUi(); }
     else if (a === 'cast-bot') { const off = !botNoCast(); if (setBotNoCast(off)) toast.info(off ? `ไม่ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว` : `ใช้ทะเบียนตัวละครกับ ${botName()} แล้ว`); refreshUi(); }
     else if (a === 'cast-build') await runCastBackfill({});
@@ -4967,6 +5812,7 @@ function paintHubPanel(el) {
       <div class="mh_tp_off" title="แชทนี้มีสรุปภาพรวมจากที่อื่นอยู่แล้ว (เช่น ใน prompt ของการ์ด): ไม่ส่งเรื่องย่อของ Memory Hub ซ้ำ ความจำที่ดึงยังส่งตามปกติ">
         <label data-mh="other-chat"><input type="checkbox"${st.withOther ? ' checked' : ''}> มีสรุปจากที่อื่นแล้ว: ไม่ส่งเรื่องย่อซ้ำ</label></div>
       ${castPanelHtml(st)}
+      ${timelineClockLine(st) ? `<div class="mh_tp_tl"><i class="fa-solid fa-clock"></i> เวลาในเรื่อง: <b>${esc(timelineClockLine(st))}</b> <a href="#" data-mh="timeline">ไทม์ไลน์</a></div>` : ''}
       ${backlog ? `<div class="mh_bad"><i class="fa-solid fa-triangle-exclamation"></i> ค้าง ${pending} ข้อความ ถูกส่งเต็มทุกเทิร์น และข้อความเก่าอาจหลุดจาก context ก่อนถูกจำ <a href="#" data-mh="now">สรุปเลย</a></div>` : ''}
       ${jobHtml}
       <div class="mh_tp_btns">
@@ -5083,6 +5929,11 @@ function registerCommands() {
         name: 'memhub-cast',
         callback: async () => { await openCast(); return ''; },
         helpString: 'Memory Hub: เปิดทะเบียนตัวละครของแชทนี้ (ใครเป็นใคร ตอนนี้เป็นยังไง)',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'memhub-timeline',
+        callback: async () => { await openTimeline(); return ''; },
+        helpString: 'Memory Hub: เปิดนาฬิกาเรื่องและไทม์ไลน์แบบต่อท้ายของแชทนี้',
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'memhub-export',

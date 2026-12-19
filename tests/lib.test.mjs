@@ -1,8 +1,8 @@
 // Run: node --test tests/*.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, editDistance, parseCastBatch, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, tokenize } from '../lib.js';
-import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, BUILTIN_MODULES, modulesFromTags } from '../modules.js';
+import { ageTag, agoText, applyLore, buildTimelinePrompt, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, DEFAULT_CALENDAR, editDistance, foldTimeline, formatElapsed, formatTimelineLine, parseCastBatch, parseElapsed, parseSeedLines, parseTimeBatch, pruneTimelineEdits, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, shouldSkipReconcile, splitDays, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, takeTime, tokenize } from '../lib.js';
+import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, buildTimelineBackfillPrompt, BUILTIN_MODULES, modulesFromTags, timelineRule } from '../modules.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
 
@@ -749,3 +749,308 @@ test('mindgames and cultivation built-in modules have descriptions and match car
 
 
 
+
+// ---------------------------------------------------------------- story clock & append-only timeline (2.7)
+
+test('parseElapsed parses English, Thai, compound durations, hours, half-units, custom calendars, and zero/invalid values', () => {
+    assert.equal(parseElapsed('0d'), 0);
+    assert.equal(parseElapsed('none'), 0);
+    assert.equal(parseElapsed('same scene'), 0);
+    assert.equal(parseElapsed('ไม่ข้าม'), 0);
+    assert.equal(parseElapsed(''), 0);
+    assert.equal(parseElapsed('+2d'), 2);
+    assert.equal(parseElapsed('1y 2m 5d'), 365 + 60 + 5);
+    assert.equal(parseElapsed('+3m'), 90);
+    assert.equal(parseElapsed('2 สัปดาห์ 3 วัน'), 17);
+    assert.equal(parseElapsed('๒ สัปดาห์ ๓ วัน'), 17);
+    assert.equal(parseElapsed('+6h'), 0.25);
+    assert.equal(parseElapsed('2h 30m'), Math.round((2 / 24 + 30 / 1440) * 10000) / 10000);
+    assert.equal(parseElapsed('1d 2h 30m'), Math.round((1 + 2 / 24 + 30 / 1440) * 10000) / 10000);
+    assert.equal(parseElapsed('ครึ่งวัน'), 0.5);
+    assert.equal(parseElapsed('ครึ่งเดือน'), 15);
+    assert.equal(parseElapsed('ครึ่งปี'), 182.5);
+    assert.equal(parseElapsed('ครึ่งชั่วโมง'), Math.round((0.5 / 24) * 10000) / 10000);
+    assert.equal(parseElapsed('ประมาณ 1 ปี 2 เดือน'), 365 + 60);
+    assert.equal(parseElapsed('1 วันครึ่ง'), 1.5);
+
+    const fantasyCal = { daysPerMonth: 28, daysPerYear: 336 };
+    assert.equal(parseElapsed('1y 2m 3d', fantasyCal), 336 + 56 + 3);
+    assert.equal(parseElapsed('ครึ่งเดือน', fantasyCal), 14);
+
+    assert.equal(parseElapsed('a long while later'), null);
+    assert.equal(parseElapsed('สักพักใหญ่'), null);
+});
+
+test('splitDays and formatElapsed handle English, Thai, zero day, multi-year, and compact modes', () => {
+    assert.deepEqual(splitDays(0), { years: 0, months: 0, days: 0, totalWholeDays: 0 });
+    assert.deepEqual(splitDays(497), { years: 1, months: 4, days: 12, totalWholeDays: 497 });
+    assert.deepEqual(splitDays(365), { years: 1, months: 0, days: 0, totalWholeDays: 365 });
+
+    assert.equal(formatElapsed(0, { lang: 'en' }), 'Day 1 (same day)');
+    assert.equal(formatElapsed(0, { lang: 'en', compact: true }), '0d');
+    assert.equal(formatElapsed(497, { lang: 'en' }), '1 year 4 months 12 days');
+    assert.equal(formatElapsed(497, { lang: 'en', compact: true }), '1y 4m 12d');
+    assert.equal(formatElapsed(731, { lang: 'en' }), '2 years 1 day');
+
+    assert.equal(formatElapsed(0, { lang: 'th' }), 'วันแรก (ยังไม่ข้ามวัน)');
+    assert.equal(formatElapsed(0, { lang: 'th', compact: true }), '< 1 วัน');
+    assert.equal(formatElapsed(497, { lang: 'th' }), '1 ปี 4 เดือน 12 วัน');
+});
+
+test('takeTime and parseSummary extract time fields cleanly without leaking into text', () => {
+    const raw = `<memory>
+title: เดินทางถึงเมืองหลวง
+keys: เมืองหลวง, สำนักดาบ
+facts: none
+summary:
+- ทั้งคู่เดินทางถึงเมืองหลวงหลังข้ามภูเขา
+where: เมืองหลวง
+cast:
+- เฉินอี้ | now: มาถึงเมืองหลวง
+elapsed: +2w
+date: ปี 1 ฤดูร้อน
+timeline: - เดินทางถึงเมืองหลวงและสมัครเข้าสำนักดาบ
+</memory>`;
+    const p = parseSummary(raw);
+    assert.equal(p.text, '- ทั้งคู่เดินทางถึงเมืองหลวงหลังข้ามภูเขา');
+    assert.equal(p.where, 'เมืองหลวง');
+    assert.equal(p.cast.length, 1);
+    assert.deepEqual(p.time, {
+        elapsed: '+2w',
+        date: 'ปี 1 ฤดูร้อน',
+        entry: 'เดินทางถึงเมืองหลวงและสมัครเข้าสำนักดาบ',
+    });
+
+    // time fields before summary and cast
+    const before = parseSummary(`<memory>
+title: เช้าวันใหม่
+keys: เช้า
+elapsed: +1d
+date: none
+timeline:
+none
+summary:
+- ตื่นเช้าและเตรียมเสบียง
+</memory>`);
+    assert.equal(before.text, '- ตื่นเช้าและเตรียมเสบียง');
+    assert.deepEqual(before.time, { elapsed: '+1d', date: '', entry: '' });
+
+    // bare none on next line after elapsed/date/timeline must never leak
+    const bare = parseSummary(`<memory>
+title: คุยกัน
+keys: คุย
+summary:
+- นั่งคุยกันในโรงเตี๊ยม
+elapsed:
+none
+date:
+ไม่มี
+timeline:
+- none
+</memory>`);
+    assert.equal(bare.text, '- นั่งคุยกันในโรงเตี๊ยม');
+    assert.deepEqual(bare.time, { elapsed: '', date: '', entry: '' });
+
+    // backward compatibility: no time headings -> time is null
+    const plain = parseSummary('<memory>\ntitle: t\nkeys: k\nsummary:\n- beat\n</memory>');
+    assert.equal(plain.time, null);
+    assert.equal(plain.text, '- beat');
+});
+
+test('foldTimeline folds deltas, sub-day accumulation, seed, anchors, overrides, manual entries, and branching rewind', () => {
+    const mems = [
+        { id: 'm1', start: 0, end: 19, time: { elapsed: '+6h', date: 'ปี 1 ฤดูใบไม้ผลิ', entry: 'พบกันที่หมู่บ้าน' } },
+        { id: 'm2', start: 20, end: 39, time: { elapsed: '+6h', date: '', entry: '' } },
+        { id: 'm3', start: 40, end: 59, time: { elapsed: '+6h', date: '', entry: '' } },
+        { id: 'm4', start: 60, end: 79, time: { elapsed: '+6h', date: '', entry: 'ผ่านไปหนึ่งวันเต็ม' } },
+        { id: 'm5', start: 80, end: 99, time: { elapsed: '+2m', date: 'ปี 1 ฤดูร้อน', entry: 'ถึงเมืองหลวง' } },
+    ];
+
+    // 4 x 6h = 1 full day, plus 2m = 60 days => 61 days total (Day 62)
+    const f1 = foldTimeline(mems);
+    assert.equal(f1.totalDays, 61);
+    assert.equal(f1.dayNum, 62);
+    assert.equal(f1.currentDate, 'ปี 1 ฤดูร้อน');
+    assert.equal(f1.entries.length, 3);
+    assert.equal(f1.byMem.get('m4').totalDays, 1);
+    assert.equal(f1.byMem.get('m4').dayNum, 2);
+
+    // seed + anchor + overrides + manual
+    const edits = {
+        seed: {
+            years: 1, months: 0, days: 0,
+            startDate: 'ปี 0 ฤดูหนาว',
+            currentDate: 'ปี 1 ต้นปี',
+            entries: [{ id: 's1', date: 'ปี 0', text: 'เหตุการณ์ก่อนเริ่มบันทึก', pinned: true }],
+        },
+        anchors: {
+            m4: { totalDays: 400, date: 'ปี 2 ต้นปี' },
+        },
+        overrides: {
+            m1: { pinned: true, text: 'พบกันที่หมู่บ้าน (แก้แล้ว)' },
+            m4: { hidden: true },
+            m5: { elapsedDays: 10 },
+        },
+        manual: [
+            { id: 'u1', afterMemId: 'm1', text: 'แทรกหลัง m1', date: 'ปี 1 วันที่ 2' },
+            { id: 'u2', afterMemId: null, text: 'เหตุการณ์ล่าสุดเพิ่มเอง' },
+        ],
+    };
+    const f2 = foldTimeline(mems, edits);
+    // m1..m3 add 0.75d on top of 365d -> 365.75; m4 snaps to 400; m5 adds override 10 -> 410
+    assert.equal(f2.byMem.get('m1').totalDays, 365.25);
+    assert.equal(f2.byMem.get('m4').totalDays, 400);
+    assert.equal(f2.totalDays, 410);
+    assert.equal(f2.dayNum, 411);
+    assert.equal(f2.startDate, 'ปี 0 ฤดูหนาว');
+    assert.equal(f2.currentDate, 'ปี 1 ฤดูร้อน');
+    // visible entries: s1, m1 (edited), u1, m5, u2 (m4 is hidden)
+    assert.deepEqual(f2.entries.map(e => e.id), ['s1', 'm1', 'u1', 'm5', 'u2']);
+    assert.equal(f2.entries[1].text, 'พบกันที่หมู่บ้าน (แก้แล้ว)');
+    assert.equal(f2.entries[1].edited, true);
+    assert.equal(f2.entries[1].pinned, true);
+
+    // branching rewind: dropping tail memories rewinds the clock automatically
+    const fRewind = foldTimeline(mems.slice(0, 3));
+    assert.equal(fRewind.totalDays, 0.75);
+    assert.equal(fRewind.dayNum, 1);
+    assert.equal(fRewind.currentDate, 'ปี 1 ฤดูใบไม้ผลิ');
+});
+
+test('buildTimelinePrompt respects priority (pinned -> newest -> query recall), budget, chronological order, and archive note', () => {
+    const mems = Array.from({ length: 10 }, (_, i) => ({
+        id: `m${i + 1}`,
+        time: {
+            elapsed: '+90d',
+            date: `ช่วงที่ ${i + 1}`,
+            entry: i === 1 ? 'ค้นพบดาบมังกรโบราณในถ้ำน้ำแข็ง' : `เหตุการณ์หลักลำดับที่ ${i + 1} ของการเดินทาง`,
+        },
+    }));
+    const folded = foldTimeline(mems, {
+        overrides: { m1: { pinned: true } },
+    });
+    // Restrict budget so only pinned (m1), newest 2 (m9, m10), and query recall (m2) fit
+    const costs = new Map(folded.entries.map(e => [e.id, 30]));
+    const out = buildTimelinePrompt(folded, {
+        query: 'ดาบมังกรโบราณ ถ้ำน้ำแข็ง',
+        tokenBudget: 220, // ~95 overhead -> ~125 remaining -> m1 (30) + m10 (30) + m9 (30) + m2 (30) = 120
+        maxRecent: 2,
+        maxRecalled: 2,
+        costs,
+    });
+    assert.match(out.header, /^\[Story Clock — Elapsed since start:/);
+    assert.deepEqual(out.sentIds, ['m1', 'm2', 'm9', 'm10']);
+    assert.deepEqual(out.recalledIds, ['m2']);
+    assert.equal(out.pinnedCount, 1);
+    assert.equal(out.omitted, 6);
+    assert.match(out.text, /\[Earlier timeline archived: 6 milestones across Year \d/);
+    assert.match(out.text, /\[Timeline \(chronological; newer entries reflect later events\)\]/);
+    // Strict chronological order in text
+    assert.ok(out.text.indexOf('เหตุการณ์หลักลำดับที่ 1') < out.text.indexOf('ดาบมังกรโบราณ'));
+    assert.ok(out.text.indexOf('ดาบมังกรโบราณ') < out.text.indexOf('เหตุการณ์หลักลำดับที่ 9'));
+    assert.ok(out.text.indexOf('เหตุการณ์หลักลำดับที่ 9') < out.text.indexOf('เหตุการณ์หลักลำดับที่ 10'));
+});
+
+test('ageTag stays unchanged without storyTime and shows in-story day/year and relative elapsed age with storyTime', () => {
+    assert.equal(
+        ageTag({ kind: 'memory', index: 8, total: 58, start: 140, end: 159, chatLength: 1060 }),
+        '[Memory 8/58 · #140–#159 · ~900 messages ago]',
+    );
+    assert.equal(
+        ageTag({
+            kind: 'memory', index: 8, total: 58, start: 140, end: 159, chatLength: 1060,
+            storyTime: { yearNum: 1, dayNum: 42, date: '', deltaDays: 425, calendar: DEFAULT_CALENDAR },
+        }),
+        '[Memory 8/58 · Y1 D42 · ~1y 2m ago in-story · #140–#159]',
+    );
+    assert.equal(
+        ageTag({
+            kind: 'memory', index: 8, total: 58, start: 140, end: 159, chatLength: 1060,
+            storyTime: { yearNum: 1, dayNum: 42, date: 'ปี 1 ฤดูใบไม้ผลิ', deltaDays: 0, calendar: DEFAULT_CALENDAR },
+        }),
+        '[Memory 8/58 · ปี 1 ฤดูใบไม้ผลิ · #140–#159 · ~900 messages ago]',
+    );
+});
+
+test('pruneTimelineEdits, parseSeedLines, and parseTimeBatch', () => {
+    const edits = {
+        calendar: { daysPerMonth: 28, daysPerYear: 336 },
+        seed: { years: 1, entries: [{ id: 's1', text: 'old' }] },
+        anchors: { m1: { totalDays: 10 }, m_gone: { totalDays: 50 } },
+        overrides: { m1: { pinned: true }, m_gone: { hidden: true } },
+        manual: [
+            { id: 'u1', afterMemId: 'm1', text: 'keep' },
+            { id: 'u2', afterMemId: 'm_gone', text: 'drop' },
+            { id: 'u3', afterMemId: null, text: 'keep tail' },
+        ],
+    };
+    const pruned = pruneTimelineEdits(edits, new Set(['m1']));
+    assert.equal(pruned.changed, true);
+    assert.deepEqual(Object.keys(pruned.edits.anchors), ['m1']);
+    assert.deepEqual(Object.keys(pruned.edits.overrides), ['m1']);
+    assert.deepEqual(pruned.edits.manual.map(u => u.id), ['u1', 'u3']);
+    assert.deepEqual(pruned.edits.seed, edits.seed);
+    assert.deepEqual(pruned.edits.calendar, edits.calendar);
+    assert.equal(pruneTimelineEdits(pruned.edits, new Set(['m1'])).changed, false);
+
+    const seeded = parseSeedLines(`
+- [ปี 1 ฤดูใบไม้ผลิ] เริ่มต้นการเดินทาง
+• ปี 1 ฤดูร้อน | เข้าสำนักดาบ
+1. เหตุการณ์ไม่มีวันที่
+`);
+    assert.deepEqual(seeded, [
+        { date: 'ปี 1 ฤดูใบไม้ผลิ', text: 'เริ่มต้นการเดินทาง' },
+        { date: 'ปี 1 ฤดูร้อน', text: 'เข้าสำนักดาบ' },
+        { date: '', text: 'เหตุการณ์ไม่มีวันที่' },
+    ]);
+
+    const batch = parseTimeBatch(`<time n="1">
+elapsed: +2w
+date: ปี 1 ฤดูใบไม้ร่วง
+timeline: ปิดฉากศึกชายแดน
+</time>
+<time n="2">
+elapsed: 0d
+date: none
+timeline: none
+</time>
+<time n="3">
+elapsed: +1m
+timeline: กำลังเดิน`);
+    assert.equal(batch.size, 3);
+    assert.deepEqual(batch.get(1), { elapsed: '+2w', date: 'ปี 1 ฤดูใบไม้ร่วง', entry: 'ปิดฉากศึกชายแดน', closed: true });
+    assert.deepEqual(batch.get(2), { elapsed: '0d', date: '', entry: '', closed: true });
+    assert.equal(batch.get(3).closed, false);
+});
+
+test('modules.js timelineRule, buildPrompt, buildOverviewRule, and buildTimelineBackfillPrompt', () => {
+    const timeMod = BUILTIN_MODULES.find(m => m.id === 'time');
+    const pOff = buildPrompt([timeMod], { timeline: null });
+    assert.doesNotMatch(pOff, /\belapsed:/);
+    assert.doesNotMatch(pOff, /\btimeline:/);
+
+    const pAuto = buildPrompt([timeMod], { timeline: { askEntry: true, every: 0 } });
+    assert.match(pAuto, /elapsed: <time passed in NEW MESSAGES only/);
+    assert.match(pAuto, /date: <in-story date\/season at end/);
+    assert.match(pAuto, /timeline: <one concise milestone sentence/);
+    assert.match(pAuto, /ONLY if a major event/);
+
+    const pEverySkip = buildPrompt([timeMod], { timeline: { askEntry: false, every: 3 } });
+    assert.match(pEverySkip, /elapsed: <time passed in NEW MESSAGES only/);
+    assert.match(pEverySkip, /date: <in-story date\/season at end/);
+    assert.doesNotMatch(pEverySkip, /timeline:/);
+
+    const pEveryAsk = timelineRule({ askEntry: true, every: 3 });
+    assert.match(pEveryAsk, /TIMELINE WINDOW and NEW MESSAGES combined/);
+
+    const ovOff = buildOverviewRule([timeMod], { timeline: false });
+    assert.match(ovOff, /Time: current in-story date\/time/);
+    const ovOn = buildOverviewRule([timeMod], { timeline: true });
+    assert.match(ovOn, /Time & deadlines:.*do not count total days\/years here/);
+
+    const bfArcs = buildTimelineBackfillPrompt({ fromArcs: true });
+    assert.match(bfArcs, /ARCS below/);
+    assert.match(bfArcs, /<time n="1">/);
+    const bfMems = buildTimelineBackfillPrompt({ fromArcs: false });
+    assert.match(bfMems, /MEMORIES below/);
+});

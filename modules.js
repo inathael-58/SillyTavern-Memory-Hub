@@ -285,7 +285,55 @@ cast:
 </cast>`;
 }
 
-export function buildPrompt(mods, { group = false, cast = null } = {}) {
+/**
+ * Rules for Story Clock & append-only timeline lines in a memory (see lib.js foldTimeline).
+ * Active only when the bot uses the built-in `time` module.
+ */
+export function timelineRule({ askEntry = true, every = 0 } = {}) {
+    const lines = [
+        '- elapsed: how much in-story time passed during NEW MESSAGES ONLY (never cumulative from story start). Use compact units like "0d", "+3h", "+2d", "+1w", "+3m", "+1y", or "1y 2m 5d". Write "0d" if the scene continues on the same day without skipping time.',
+        '- date: current in-story date, season, or year at the end of NEW MESSAGES if mentioned or clear (e.g. "Year 2, Spring, Day 14"), otherwise "none".',
+    ];
+    if (askEntry) {
+        if (every > 1) {
+            lines.push('- timeline: ONE concise chronological milestone sentence summarizing what happened across TIMELINE WINDOW and NEW MESSAGES combined (for an append-only chronicle; never rewrite earlier events), or "none" if nothing notable happened.');
+        } else {
+            lines.push('- timeline: ONE concise chronological milestone sentence ONLY if a major event, turning point, journey, or time skip happened in NEW MESSAGES (append-only; never rewrite earlier events). Write "none" for ordinary dialogue or small scenes.');
+        }
+    }
+    return lines.join('\n');
+}
+
+/**
+ * Manual opt-in backfill prompt for Story Clock & timeline from existing arcs or memories.
+ * Reads numbered arcs (`fromArcs: true`) or memories (`fromArcs: false`), 10 per call.
+ */
+export function buildTimelineBackfillPrompt({ fromArcs = false } = {}) {
+    const unit = fromArcs ? 'arc' : 'memory';
+    const units = fromArcs ? 'ARCS' : 'MEMORIES';
+    const unitsLower = fromArcs ? 'arcs' : 'memories';
+    return `You are the chronicler of an ongoing story, building its Story Clock and append-only timeline.
+${units} below are summaries of the story so far, numbered, oldest first. For each ${unit}, note how much in-story time passed during that ${unit} only, the in-story date/season at its end, and one concise milestone sentence if a notable event happened.
+
+Rules:
+- Write date and timeline in the same language the ${unitsLower} are written in.
+- Use only what the ${unitsLower} say. No guessing.
+- elapsed: duration passed in THAT ${unit} ONLY (never cumulative from story start). Use compact units like "0d", "+3h", "+2d", "+2w", "+3m", "+1y", or "1y 2m 5d". Write "0d" if no time passed or it is unclear.
+- date: in-story date, season, or year at the end of that ${unit} if mentioned or clear, otherwise "none".
+- timeline: ONE concise chronological milestone sentence for that ${unit}, or "none" if nothing notable happened.
+
+Answer in exactly this format and nothing else, one block per ${unit}, in order:
+<time n="1">
+elapsed: <duration passed in this part only, e.g. 0d, +2w, +3m>
+date: <in-story date/season at end, or none>
+timeline: <one concise milestone sentence, or none>
+</time>
+<time n="2">
+...
+</time>`;
+}
+
+export function buildPrompt(mods, { group = false, cast = null, timeline = null } = {}) {
     const keep = [...BASE_KEEP, ...mods.flatMap(m => m.keep ?? [])];
     const skip = ['flavour text', 'repeated description', ...mods.flatMap(m => m.skip ?? [])];
     if (!mods.some(m => m.id === 'stats')) skip.push('status panels');
@@ -293,6 +341,7 @@ export function buildPrompt(mods, { group = false, cast = null } = {}) {
     const who = group || mods.some(m => m.id === 'ensemble')
         ? 'an ongoing story with {{user}} and several characters'
         : 'an ongoing roleplay between {{user}} and {{char}}';
+    const tlFormat = timeline ? `\nelapsed: <time passed in NEW MESSAGES only, e.g. 0d, +2d, +3m>\ndate: <in-story date/season at end, or none>${timeline.askEntry ? '\ntimeline: <one concise milestone sentence, or none>' : ''}` : '';
 
     return `You are the memory keeper of ${who}.
 Read NEW MESSAGES and write one compact memory of them.
@@ -307,6 +356,7 @@ ${bullets(keep)}
 - summary: at most {{memory_bullets}} bullets, one short sentence each (about {{memory_words}} words in total). One bullet per story beat; merge small beats. Keep a detail only if it would still matter 50 messages later; leave out teasing and banter unless it changed something.
 - keys: 3-8 names of concrete things someone would say when this memory becomes relevant again (${[...new Set(keyKinds.join(', ').split(/,\s*/))].join(', ')}). Not adjectives, jokes or body parts. Never use {{user}} or {{char}} alone as a key.
 ${cast ? `${castRule(cast)}
+` : ''}${timeline ? `${timelineRule(timeline)}
 ` : ''}{{overview_rule}}
 Answer in exactly this format and nothing else:
 <memory>
@@ -317,20 +367,22 @@ summary:
 - ...${cast ? `
 where: <place>
 cast:
-- Name | field: value | …` : ''}
+- Name | field: value | …` : ''}${tlFormat}
 </memory>{{overview_format}}`;
 }
 
 const CAST_OVERVIEW = 'Characters: the main characters only, at most 8, one line each (role, current state and mood, how they feel about {{user}} and the others); a separate character registry keeps everyone else';
+const TIME_OVERVIEW = 'Time & deadlines: immediate time of day and upcoming deadlines or countdowns (elapsed duration and past timeline are tracked separately — do not count total days/years here)';
 
 /**
  * The story-so-far instruction: free prose, or fixed headings when modules ask for them.
  * `anchor` = written again from the arcs instead of updated from the last version
  * (keeps the story-so-far from drifting over hundreds of rewrites).
  */
-export function buildOverviewRule(mods, { anchor = false, cast = false } = {}) {
+export function buildOverviewRule(mods, { anchor = false, cast = false, timeline = false } = {}) {
     // with the cast registry, the story-so-far keeps only the main characters; the registry has the rest
-    const heads = mods.map(m => (cast && m.id === 'ensemble' ? CAST_OVERVIEW : m.overview)).filter(Boolean);
+    // with Story Clock, the time heading keeps only immediate time-of-day and upcoming deadlines
+    const heads = mods.map(m => (cast && m.id === 'ensemble' ? CAST_OVERVIEW : timeline && m.id === 'time' ? TIME_OVERVIEW : m.overview)).filter(Boolean);
     const source = anchor
         ? 'write the story so far again from the arcs (EARLIER ARCS, and the arc you just wrote if any) and every memory given (MEMORIES and LATER MEMORIES, also those after the cut). Use PREVIOUS OVERVIEW only for details these lack (who is who, disguises, secrets still hidden, the current moment)'
         : 'rewrite PREVIOUS OVERVIEW';
