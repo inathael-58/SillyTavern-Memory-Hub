@@ -739,6 +739,14 @@ export function arcBounds(target) {
     return { target: t, min, max };
 }
 
+/** Memories an arc may hold, in story order: carried ones from earlier chats, then this chat's chunks. */
+export function arcUnits(st) {
+    const ok = m => String(m.text ?? '').trim();
+    const carry = st.memories.filter(m => m.source === 'carry' && ok(m));
+    const own = st.memories.filter(m => m.source === 'auto' && ok(m)).sort((a, b) => (a.start - b.start) || (a.ts - b.ts));
+    return [...carry, ...own];
+}
+
 /**
  * Brings arcs in line with the memories that exist now: members that are gone
  * are dropped (the arc becomes stale and must be rewritten), empty arcs go,
