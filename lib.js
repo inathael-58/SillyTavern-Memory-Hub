@@ -1387,7 +1387,23 @@ export function foldTimeline(memories, edits = {}) {
         });
     }
 
-    const hasData = totalDays > 0 || !!currentDate || !!startDate || entries.length > 0 || list.some(m => m?.time != null);
+    let finalEntries = entries;
+    if (edits?.customOrderEnabled === true && Array.isArray(edits.order) && entries.length > 1) {
+        const byId = new Map(entries.map(e => [e.id, e]));
+        const placed = new Set();
+        const reordered = [];
+        for (const id of edits.order) {
+            if (placed.has(id) || !byId.has(id)) continue;
+            reordered.push(byId.get(id));
+            placed.add(id);
+        }
+        for (const e of entries) {
+            if (!placed.has(e.id)) reordered.push(e);
+        }
+        finalEntries = reordered;
+    }
+
+    const hasData = totalDays > 0 || !!currentDate || !!startDate || finalEntries.length > 0 || list.some(m => m?.time != null);
     return {
         calendar: cal,
         totalDays,
@@ -1396,9 +1412,15 @@ export function foldTimeline(memories, edits = {}) {
         startDate,
         currentDate,
         hasData,
-        entries,
+        entries: finalEntries,
         byMem,
     };
+}
+
+/** Resolves whether full timeline injection is active for a chat (per-chat override > global > false). */
+export function effectiveTimelineSendAll(st, settings) {
+    if (typeof st?.timelineEdits?.sendAll === 'boolean') return st.timelineEdits.sendAll;
+    return !!settings?.timelineSendAll;
 }
 
 /** Formats one timeline entry line for prompt injection. */
@@ -1414,7 +1436,7 @@ export function formatTimelineLine(entry) {
  * Builds the compact `KEY_TIMELINE` prompt block with token/char budget awareness.
  * Priority: pinned entries -> newest entries (up to `maxRecent`) -> query-matched older entries.
  */
-export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRecent = 12, maxRecalled = 2, costs = null, tokenBudget = 0 } = {}) {
+export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRecent = 12, maxRecalled = 2, costs = null, tokenBudget = 0, sendAll = false } = {}) {
     if (!folded?.hasData) return { text: '', sentIds: [], omitted: 0, pinnedCount: 0, recalledIds: [], header: '' };
 
     const headParts = [`Elapsed since start: ${formatElapsed(folded.totalDays, { lang: 'en', calendar: folded.calendar })} (Day ${folded.dayNum})`];
@@ -1427,6 +1449,26 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
         return { text: header, sentIds: [], omitted: 0, pinnedCount: 0, recalledIds: [], header };
     }
 
+    const sectionHead = '[Timeline (chronological; newer entries reflect later events)]';
+    if (sendAll) {
+        let pinnedCount = 0;
+        const sentIds = [];
+        const lines = [header, sectionHead];
+        for (const e of entries) {
+            if (e.pinned) pinnedCount++;
+            sentIds.push(e.id);
+            lines.push(formatTimelineLine(e));
+        }
+        return {
+            text: lines.join('\n'),
+            sentIds,
+            omitted: 0,
+            pinnedCount,
+            recalledIds: [],
+            header,
+        };
+    }
+
     const useTokens = tokenBudget > 0;
     const estimateStr = s => (useTokens ? Math.ceil(s.length / 2.2) : s.length);
     const lineOf = new Map();
@@ -1437,7 +1479,6 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
         return estimateStr(line);
     };
 
-    const sectionHead = '[Timeline (chronological; newer entries reflect later events)]';
     const overhead = estimateStr(header) + estimateStr(sectionHead) + (useTokens ? 20 : 80);
     let remaining = Math.max(0, (useTokens ? tokenBudget : maxChars) - overhead);
 
@@ -1524,9 +1565,9 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
 }
 
 /**
- * Drops anchors, overrides, and anchored manual entries referencing memories
- * that no longer exist (e.g. after branching/reconcile). Preserves seed,
- * calendar, and unanchored manual entries.
+ * Drops anchors, overrides, anchored manual entries, and `order` entries
+ * referencing memories that no longer exist (e.g. after branching/reconcile).
+ * Preserves live seed, calendar, unanchored manual entries, and flags.
  */
 export function pruneTimelineEdits(edits, liveMemIds) {
     if (!edits || typeof edits !== 'object') return { edits, changed: false };
@@ -1557,6 +1598,26 @@ export function pruneTimelineEdits(edits, liveMemIds) {
             return false;
         });
         out.manual = next;
+    }
+    if (Array.isArray(edits.order)) {
+        const validIds = new Set(live);
+        (out.seed?.entries ?? []).forEach((se, idx) => {
+            if (se) validIds.add(se.id || `seed_${idx + 1}`);
+        });
+        for (const u of out.manual ?? []) {
+            if (u?.id) validIds.add(u.id);
+        }
+        const seen = new Set();
+        const nextOrder = [];
+        for (const id of edits.order) {
+            if (typeof id === 'string' && validIds.has(id) && !seen.has(id)) {
+                seen.add(id);
+                nextOrder.push(id);
+            } else {
+                changed = true;
+            }
+        }
+        out.order = nextOrder;
     }
     return { edits: changed ? out : edits, changed };
 }

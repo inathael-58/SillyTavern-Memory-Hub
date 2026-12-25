@@ -1,6 +1,6 @@
 # แบบร่าง: นาฬิกาเรื่อง & ไทม์ไลน์แบบต่อท้าย (Story Clock & Append-Only Timeline)
 
-สถานะ: ออกแบบเสร็จแล้ว · เริ่มใช้ใน 2.7.0
+สถานะ: ออกแบบเสร็จแล้ว · เริ่มใช้ใน 2.7.0 · อัปเดต 2.8.0 (Send All, Bulk Edit/Delete, Tier A/B reordering)
 
 ## 1. ปัญหาของแชทยาว 6,000+ ข้อความ
 
@@ -71,8 +71,11 @@ st.timelineEdits = {
     // [memId]: { text?: string|null, date?: string, elapsedDays?: number, pinned?: boolean, hidden?: boolean }
   },
   manual: [
-    // { id: 'u1', afterMemId: string|null, date?: string, text: string, pinned?: boolean }
+    // { id: 'u1', afterMemId: string|null, beforeStart?: boolean, date?: string, text: string, pinned?: boolean }
   ],
+  sendAll: undefined,            // optional boolean override per chat (undefined = inherit settings.timelineSendAll)
+  customOrderEnabled: false,     // Tier B opt-in free reordering flag
+  order: [],                     // optional entry ID order (mem.id, seed.id, manual.id) used only when customOrderEnabled === true
 };
 ```
 
@@ -93,3 +96,24 @@ st.timelineEdits = {
 
 1. **ตั้งจุดตั้งต้น / วางไทม์ไลน์เดิม (0 API):** กรอกเวลาสะสมที่ผ่านไปแล้ว (`ปี / เดือน / วัน`) + วันที่ปัจจุบัน + วางบรรทัดไทม์ไลน์เดิม (เช่น ที่ก๊อปมาจาก *As you command* หรือโน้ตส่วนตัว) ระบบจะแตกบรรทัดด้วย `parseSeedLines` เข้า `seed.entries` ทันที
 2. **สร้างย้อนหลังจากภาคหรือความจำเดิม (Backfill แบบกดเองเท่านั้น):** แสดงจำนวนก้อน/ภาคและจำนวนครั้งที่ต้องเรียก API (ชุดละ 10 รายการ ใช้แท็ก `<time n="i">`) ให้ผู้เล่นยืนยันก่อนทุกครั้ง โดยถ้ามีภาค (`arcs`) อยู่แล้วจะแนะนำให้ทำจากภาคก่อนเพื่อประหยัด API
+
+## 6. ความสามารถขั้นสูง (2.8.0 · Opt-in ทั้งหมด)
+
+### 6.1 โหมดส่งไทม์ไลน์ทั้งหมด (`Send All`)
+- ลำดับความสำคัญด้วย `effectiveTimelineSendAll(st, settings)`: ค่าเฉพาะแชท (`st.timelineEdits.sendAll`) มีสิทธิ์เหนือค่าหลัก (`settings.timelineSendAll`) และค่าเริ่มต้นคือ `false`
+- เมื่อเปิดใช้งาน `buildTimelinePrompt(folded, { sendAll: true })` จะส่งครบทุกเหตุการณ์ตามลำดับ ข้าม `tokenBudget`, `maxChars`, `maxRecent`, `maxRecalled` และไม่ใส่บรรทัด `Earlier timeline archived`
+- ใน `intercept()` จะข้ามลูปนับโทเคนทีละบรรทัดและนับครั้งเดียวบนข้อความรวม เพื่อลดความหน่วงในแชทที่มีหลายร้อยรายการ พร้อมบันทึก `sendAll` ไว้แสดงใน **ส่งล่าสุด**
+- ป้องกันเปิดพลาด 2 ชั้น: กล่องยืนยันคำเตือนใน Settings (พร้อมทำให้ช่องงบจาง/ปิดชั่วคราว) และกล่องยืนยันแสดงจำนวนรายการ/โทเคนจริงโดยประมาณพร้อมแถบเตือนค้างไว้ในหน้าไทม์ไลน์ (อัปเดตตัวเลขแบบ async ด้วย monotonic render guard เพื่อไม่ให้ `draw()` race กัน)
+- รักษาค่า `sendAll` ผ่าน `continueInNewChat`, `mergeForeign` (ไม่ทับค่าที่ตั้งไว้แล้วบนแชทปลายทาง) และ Export
+
+### 6.2 จัดการหลายรายการ (Bulk) และตัวช่วยโหลด Seed
+- ซ่อนหลังปุ่ม **เลือกหลายรายการ** เพื่อไม่ให้หน้าเริ่มต้นรก
+- เลือกรายการทีละอัน, **เลือกทั้งปีนี้**, ปักหมุด/เอาหมุดออกรวม, แก้ไขรวมฟอร์มเดียว (**บันทึกทั้งหมด**), คัดลอกเป็น `[วันที่] ข้อความ` และซ่อน/ลบพร้อมยืนยันที่แยกจำนวน `auto` (ซ่อน กู้คืนได้) ออกจาก `seed` / `manual` (ลบถาวร)
+- ในฟอร์มตั้งจุดตั้งต้น มีปุ่ม **โหลดรายการตั้งต้นเดิมลงช่องนี้** เพื่อนำ `seed.entries` เดิมกลับมาแก้และเรียงใหม่เป็นกลุ่มได้อย่างรวดเร็ว (คง `id` และสถานะ `pinned` สำหรับบรรทัดที่ไม่เปลี่ยนเมื่อเลือกแทนที่)
+
+### 6.3 จัดเรียงลำดับ 2 ระดับ (Tier A / Tier B)
+- **Tier A (ปลอดภัย เปิดตลอด):** `seed` เรียง `↑`/`↓` ภายในรายการตั้งต้น, `manual` เรียง `↑`/`↓` ภายในกลุ่มตำแหน่งเดียวกันและเปลี่ยนตำแหน่ง (`beforeStart` / `afterMemId` / ท้ายไทม์ไลน์) ได้ในฟอร์มแก้ไข ส่วน `auto` ล็อกตามลำดับความจำจริง
+- **Tier B (Opt-in เฉพาะแชท · ค่าเริ่มต้นปิด):** ปุ่ม **ปลดล็อกเรียงลำดับอิสระ (ขั้นสูง)** บังคับยืนยันความเสี่ยง 3 ข้อ เมื่อเปิดจะเปลี่ยนการแสดงผลเป็นรายการต่อเนื่องไม่แยกปีพร้อมปุ่ม `↑`/`↓` ทุกรายการ และมีปุ่ม **รีเซ็ตกลับเป็นลำดับตามเนื้อเรื่อง**
+- **หลักความถูกต้องของนาฬิกาเรื่อง:** `foldTimeline` คำนวณ `totalDays`, `currentDate`, `byMem` และป้าย `ปี/วันที่` จากลำดับความจำจริง**ก่อนเสมอ** แล้วจึงจัดเรียง `entries` ตาม `edits.order` เฉพาะเมื่อ `customOrderEnabled === true` รายการใหม่ที่ยังไม่อยู่ใน `order` จะต่อท้ายตามลำดับธรรมชาติ
+- `pruneTimelineEdits` ตัด ID ที่ตายแล้วออกจาก `edits.order` โดยคง ID ของ `seed`, `manual` และ `liveMemIds` ที่ยังมีชีวิตไว้
+- `mergeTimelineEdits` คง `customOrderEnabled` (ถ้าปลายทางยังไม่กำหนด) และ remap `from.order` ผ่าน `idMap` ของความจำ + `uid()` ใหม่ของ `manual` + ID ของ `seed` โดยไม่ทับ `te.order` เดิมที่มีข้อมูลอยู่แล้ว

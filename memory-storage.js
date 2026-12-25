@@ -57,6 +57,7 @@ export const DEFAULTS = Object.freeze({
     timelineEnabled: true,  // Story Clock & append-only timeline (active only when the bot uses the `time` module)
     timelineEvery: 0,       // 0 = auto (major milestones on any chunk), 1..20 = ask for a timeline line every N chunks
     timelineBudget: 500,    // token budget for KEY_TIMELINE per turn
+    timelineSendAll: false, // opt-in: inject full timeline every turn regardless of token budget
     timelineDaysPerMonth: 30,
     timelineDaysPerYear: 365,
     style: 'modules',       // modules | custom

@@ -363,17 +363,32 @@ html.mhub-pal :where(#mh_topbar_panel, .mh_hubpop, #mh_ownbar, .mh_manager, .mem
 body .mh_spin { display: inline-block; animation: mh_spin 1s steps(8) infinite !important; }
 @keyframes mh_spin { to { transform: rotate(360deg); } }
 
-/* story clock & timeline (2.7) */
+/* story clock & timeline (2.7–2.8) */
 .memory-hub-settings .mh_tl_calrow { display: flex; flex-wrap: wrap; gap: 0.4em; min-width: 0; max-width: 100%; }
 .memory-hub-settings .mh_tl_calrow .mh_row { flex: 1 1 8em; min-width: 0; max-width: 100%; margin: 0; }
+.memory-hub-settings .mh_tl_dim { opacity: 0.55; }
 .mh_tl_hdr { margin-top: 0.25em; font-size: 0.92em; overflow-wrap: anywhere; }
 :is(#mh_topbar_panel, .mh_hubpop) .mh_tp_tl { margin: 0.25em 0; font-size: 0.92em; overflow-wrap: anywhere; }
 :is(#mh_topbar_panel, .mh_hubpop) .mh_tp_tl a { margin-left: 0.4em; }
 .mh_tlmgr { overflow-wrap: anywhere; }
 .mh_tlmgr :is(.text_pole, select, textarea, input) { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.mh_tlmgr .mh_btns .menu_button { white-space: normal; text-align: center; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.mh_tlmgr .mh_tl_toolbar .menu_button.mh_on { border-color: var(--SmartThemeQuoteColor); color: var(--SmartThemeQuoteColor); }
 .mh_tlmgr .mh_tl_offbox { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4em; padding: 0.5em 0.65em; border: 1px solid var(--SmartThemeBorderColor); border-radius: 6px; margin-bottom: 0.5em; }
 .mh_tlmgr .mh_tl_summary { padding: 0.6em 0.75em; margin-bottom: 0.5em; }
 .mh_tlmgr .mh_tl_clock_main { display: flex; flex-direction: column; gap: 0.25em; overflow-wrap: anywhere; }
+.mh_tlmgr .mh_tl_sendall_ctrl { margin-top: 0.35em; padding-top: 0.35em; border-top: 1px solid var(--SmartThemeBorderColor); min-width: 0; }
+.mh_tlmgr .mh_tl_sendall_ctrl label.checkbox_label { display: flex; align-items: center; gap: 0.4em; font-size: 0.9em; overflow-wrap: anywhere; }
+.mh_tlmgr .mh_tl_sendall_row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35em; font-size: 0.9em; min-width: 0; }
+.mh_tlmgr .mh_tl_sendall_row .menu_button { width: auto; flex: 0 1 auto; white-space: normal; text-align: center; margin: 0; padding: 0.25em 0.6em; }
+.mh_tlmgr .mh_tl_warnbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4em; padding: 0.45em 0.65em; margin-bottom: 0.45em; border: 1px solid var(--mhub-warn-text); border-left: 3px solid var(--mhub-warn-text); border-radius: 6px; background: var(--mhub-p-surface2, transparent); min-width: 0; }
+.mh_tlmgr .mh_tl_warnbar_text { flex: 1 1 12em; min-width: 0; font-size: 0.9em; overflow-wrap: anywhere; }
+.mh_tlmgr .mh_tl_warnbar_text i { color: var(--mhub-warn-text); }
+.mh_tlmgr .mh_tl_warnbar .menu_button { width: auto; flex: 0 1 auto; white-space: normal; text-align: center; margin: 0; padding: 0.25em 0.6em; }
+.mh_tlmgr .mh_tl_orderbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4em; padding: 0.45em 0.65em; margin-bottom: 0.45em; border: 1px solid var(--SmartThemeQuoteColor); border-left: 3px solid var(--SmartThemeQuoteColor); border-radius: 6px; background: var(--mhub-p-surface2, transparent); min-width: 0; }
+.mh_tlmgr .mh_tl_orderbar_text { flex: 1 1 12em; min-width: 0; font-size: 0.88em; overflow-wrap: anywhere; }
+.mh_tlmgr .mh_tl_orderbar_text i { color: var(--SmartThemeQuoteColor); }
+.mh_tlmgr .mh_tl_orderbar .menu_button { width: auto; flex: 0 1 auto; white-space: normal; text-align: center; margin: 0; padding: 0.25em 0.6em; }
 .mh_tlmgr .mh_tl_controls { display: flex; flex-wrap: wrap; gap: 0.4em; align-items: center; margin: 0.4em 0; }
 .mh_tlmgr .mh_tl_controls .mh_search { flex: 1.5 1 10em; width: 0; min-width: 0; margin: 0; }
 .mh_tlmgr .mh_tl_controls .mh_tl_filter { flex: 1 1 8em; width: 0; min-width: 0; margin: 0; }
@@ -384,10 +399,24 @@ body .mh_spin { display: inline-block; animation: mh_spin 1s steps(8) infinite !
 .mh_tlmgr .mh_tl_grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(11em, 1fr)); gap: 0.4em; min-width: 0; }
 .mh_tlmgr .mh_tl_grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.4em; min-width: 0; }
 .mh_tlmgr .mh_tl_hidden_note { font-size: 0.88em; margin: 0.25em 0 0.4em; }
+.mh_tlmgr .mh_tl_bulkbar:empty { display: none; }
+.mh_tlmgr .mh_tl_bulkbar { position: sticky; top: 0; z-index: 2; padding: 0.45em 0.6em; margin: 0.35em 0 0.5em; border: 1px solid var(--SmartThemeBorderColor); border-radius: 6px; background: var(--mhub-p-surface, var(--SmartThemeBlurTintColor)); display: flex; flex-direction: column; gap: 0.3em; min-width: 0; max-width: 100%; }
+.mh_tlmgr .mh_tl_bulkbar_head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35em; font-size: 0.9em; min-width: 0; }
+.mh_tlmgr .mh_tl_bulkbar_head .mh_btns { margin: 0; }
+.mh_tlmgr .mh_tl_bulkbar_acts { margin: 0; }
+.mh_tlmgr .mh_tl_bulkbar .menu_button.mh_disabled { opacity: 0.4; pointer-events: none; }
+.mh_tlmgr .mh_tl_bedit_list { display: flex; flex-direction: column; gap: 0.5em; max-height: 45vh; overflow-y: auto; padding-right: 0.15em; min-width: 0; }
+.mh_tlmgr .mh_tl_bedit_row { display: flex; flex-direction: column; gap: 0.3em; padding: 0.45em; border: 1px solid var(--SmartThemeBorderColor); border-radius: 6px; min-width: 0; }
+.mh_tlmgr .mh_tl_bedit_head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em; font-size: 0.85em; }
+.mh_tlmgr .mh_tl_flat { display: flex; flex-direction: column; gap: 0.35em; }
 .mh_tlmgr .mh_tl_year { margin-bottom: 0.5em; }
-.mh_tlmgr .mh_tl_year_head { display: flex; align-items: center; gap: 0.45em; cursor: pointer; user-select: none; padding: 0.35em 0.5em; border-radius: 6px; border: 1px solid var(--SmartThemeBorderColor); background: var(--mhub-p-surface2, transparent); margin-bottom: 0.35em; }
+.mh_tlmgr .mh_tl_year_head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.45em; cursor: pointer; user-select: none; padding: 0.35em 0.5em; border-radius: 6px; border: 1px solid var(--SmartThemeBorderColor); background: var(--mhub-p-surface2, transparent); margin-bottom: 0.35em; min-width: 0; }
+.mh_tlmgr .mh_tl_year_title { display: inline-flex; align-items: center; gap: 0.45em; min-width: 0; overflow-wrap: anywhere; }
+.mh_tlmgr .mh_tl_sel_year { width: auto; flex: 0 0 auto; margin: 0; padding: 0.15em 0.5em; font-size: 0.82em; white-space: nowrap; }
 .mh_tlmgr .mh_tl_year_body { display: flex; flex-direction: column; gap: 0.35em; padding-left: 0.35em; border-left: 2px solid var(--SmartThemeBorderColor); }
 .mh_tlmgr .mh_tl_item { margin-bottom: 0; padding: 0.5em 0.65em; }
+.mh_tlmgr .mh_tl_item.mh_tl_selected { background: var(--mhub-p-accent-soft, transparent); border-color: var(--SmartThemeQuoteColor); }
+.mh_tlmgr .mh_tl_chk_wrap { display: inline-flex; align-items: center; margin: 0; cursor: pointer; }
 .mh_tlmgr .mh_tl_head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.3em; margin-bottom: 0.25em; }
 .mh_tlmgr .mh_tl_meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em; font-size: 0.85em; min-width: 0; }
 .mh_tlmgr .mh_tl_badge { font-weight: bold; padding: 0.05em 0.45em; border-radius: 999px; border: 1px solid var(--SmartThemeQuoteColor); color: var(--SmartThemeQuoteColor); }
@@ -398,6 +427,8 @@ body .mh_spin { display: inline-block; animation: mh_spin 1s steps(8) infinite !
 .mh_tlmgr .mh_tl_actions { display: flex; flex-wrap: wrap; gap: 0.1em; }
 .mh_tlmgr .mh_tl_actions .mh_icon { min-width: 2em; min-height: 2em; display: inline-flex; align-items: center; justify-content: center; }
 .mh_tlmgr .mh_tl_actions .mh_icon.mh_on { opacity: 1; color: var(--SmartThemeQuoteColor); }
+.mh_tlmgr .mh_tl_actions .mh_icon.mh_disabled { opacity: 0.25; pointer-events: none; }
 .mh_tlmgr .mh_tl_text { overflow-wrap: anywhere; line-height: 1.45; }
 .mh_tlmgr .mh_tl_inline_edit { display: flex; flex-direction: column; gap: 0.35em; margin-top: 0.35em; padding-top: 0.35em; border-top: 1px solid var(--SmartThemeBorderColor); }
 .mh_tlmgr .mh_tl_inline_edit label { display: flex; flex-direction: column; gap: 0.15em; font-size: 0.88em; min-width: 0; }
+.mh_tlmgr .mh_tl_inline_edit select { width: 100%; min-width: 0; max-width: 100%; margin: 0; }
