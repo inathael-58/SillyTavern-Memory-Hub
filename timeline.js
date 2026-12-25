@@ -240,20 +240,23 @@ export function createTimeline({
         const orderBtn = root.querySelector('.mh_tl_order_btn');
         const bfBtn = root.querySelector('.mh_tl_backfill_btn');
 
+        const captureRowDraft = row => {
+            const id = row?.dataset?.id;
+            if (!id) return;
+            const next = {};
+            const dateEl = row.querySelector('.mh_tl_bedit_date');
+            if (dateEl && dateEl.value !== (dateEl.dataset.origDate ?? '')) next.date = dateEl.value;
+            const textEl = row.querySelector('.mh_tl_bedit_text');
+            if (textEl && textEl.value !== (textEl.dataset.origText ?? '')) next.text = textEl.value;
+            const deltaEl = row.querySelector('.mh_tl_bedit_delta');
+            if (deltaEl && deltaEl.value !== (deltaEl.dataset.origDelta ?? '')) next.delta = deltaEl.value;
+            if (Object.keys(next).length) bulkDrafts.set(id, next);
+            else bulkDrafts.delete(id);
+        };
+
         const captureBulkDrafts = () => {
             if (panelMode !== 'bulk-edit') return;
-            for (const row of panelEl.querySelectorAll('.mh_tl_bedit_row')) {
-                const id = row.dataset.id;
-                if (!id) continue;
-                const dateEl = row.querySelector('.mh_tl_bedit_date');
-                const textEl = row.querySelector('.mh_tl_bedit_text');
-                const deltaEl = row.querySelector('.mh_tl_bedit_delta');
-                bulkDrafts.set(id, {
-                    ...(dateEl ? { date: dateEl.value } : {}),
-                    ...(textEl ? { text: textEl.value } : {}),
-                    ...(deltaEl ? { delta: deltaEl.value } : {}),
-                });
-            }
+            for (const row of panelEl.querySelectorAll('.mh_tl_bedit_row')) captureRowDraft(row);
         };
 
         const ensureSeedIds = te => {
@@ -373,15 +376,18 @@ export function createTimeline({
             }
             const items = rows.map(e => {
                 const draft = bulkDrafts.get(e.id);
+                const baseDate = e.date ?? '';
+                const baseDelta = String(Number(e.deltaDays) || 0);
+                const baseText = e.text;
                 const srcTag = e.kind === 'seed' ? 'ตั้งต้น' : e.kind === 'manual' ? 'เพิ่มเอง' : (e.end >= 0 ? `#${e.start}–#${e.end}` : 'จากแชทก่อน');
                 const tag = e.kind === 'seed' && e.atDays == null ? 'ก่อนเริ่มบันทึก' : `ปี ${e.yearNum} · วันที่ ${e.dayNum}`;
                 return `<div class="mh_tl_bedit_row" data-id="${esc(e.id)}" data-kind="${esc(e.kind)}">
                   <div class="mh_tl_bedit_head"><span class="mh_tl_badge">${esc(tag)}</span> <span class="mh_tl_src">${esc(srcTag)}</span></div>
                   <div class="mh_tl_grid2">
-                    <label><span>วันที่ในเรื่อง</span><input type="text" class="text_pole mh_tl_bedit_date" data-orig-date="${esc(e.date ?? '')}" value="${esc(draft?.date ?? e.date ?? '')}"></label>
-                    ${e.kind === 'auto' ? `<label><span>เวลาผ่านไป (วัน)</span><input type="number" step="0.25" min="0" class="text_pole mh_tl_bedit_delta" value="${esc(draft?.delta ?? String(Number(e.deltaDays) || 0))}"></label>` : '<div></div>'}
+                    <label><span>วันที่ในเรื่อง</span><input type="text" class="text_pole mh_tl_bedit_date" data-orig-date="${esc(baseDate)}" value="${esc(draft && 'date' in draft ? draft.date : baseDate)}"></label>
+                    ${e.kind === 'auto' ? `<label><span>เวลาผ่านไป (วัน)</span><input type="number" step="0.25" min="0" class="text_pole mh_tl_bedit_delta" data-orig-delta="${esc(baseDelta)}" value="${esc(draft && 'delta' in draft ? draft.delta : baseDelta)}"></label>` : '<div></div>'}
                   </div>
-                  <label><span>เหตุการณ์</span><input type="text" class="text_pole mh_tl_bedit_text" value="${esc(draft?.text ?? e.text)}"></label>
+                  <label><span>เหตุการณ์</span><input type="text" class="text_pole mh_tl_bedit_text" data-orig-text="${esc(baseText)}" value="${esc(draft && 'text' in draft ? draft.text : baseText)}"></label>
                 </div>`;
             }).join('');
             return `<div class="mh_card mh_tl_form">
@@ -729,15 +735,7 @@ export function createTimeline({
         panelEl.addEventListener('input', e => {
             if (panelMode !== 'bulk-edit') return;
             const row = e.target instanceof Element ? e.target.closest('.mh_tl_bedit_row') : null;
-            if (!row?.dataset.id) return;
-            const dateEl = row.querySelector('.mh_tl_bedit_date');
-            const textEl = row.querySelector('.mh_tl_bedit_text');
-            const deltaEl = row.querySelector('.mh_tl_bedit_delta');
-            bulkDrafts.set(row.dataset.id, {
-                ...(dateEl ? { date: dateEl.value } : {}),
-                ...(textEl ? { text: textEl.value } : {}),
-                ...(deltaEl ? { delta: deltaEl.value } : {}),
-            });
+            if (row) captureRowDraft(row);
         });
 
         root.addEventListener('change', async e => {
@@ -931,21 +929,24 @@ export function createTimeline({
                         const prev = te.overrides?.[id] ?? {};
                         const next = { ...prev };
                         let touched = false;
-                        if (orig && (text !== orig.text || 'text' in prev)) {
+                        if (orig && text !== orig.text) {
                             next.text = safeSlice(text, 220);
                             touched = true;
                         }
-                        if (orig && date !== (orig.date ?? '')) {
+                        if (orig && date !== origDate) {
                             if (date) next.date = safeSlice(date, 120);
                             else delete next.date;
                             touched = true;
                         }
                         const deltaInput = row.querySelector('.mh_tl_bedit_delta');
                         if (deltaInput && orig) {
-                            const delta = Number(deltaInput.value);
-                            if (Number.isFinite(delta) && delta >= 0 && delta !== (Number(orig.deltaDays) || 0)) {
-                                next.elapsedDays = delta;
-                                touched = true;
+                            const deltaRaw = String(deltaInput.value ?? '').trim();
+                            if (deltaRaw !== '') {
+                                const delta = Number(deltaRaw);
+                                if (Number.isFinite(delta) && delta >= 0 && delta !== (Number(orig.deltaDays) || 0)) {
+                                    next.elapsedDays = delta;
+                                    touched = true;
+                                }
                             }
                         }
                         if (touched) {
@@ -1220,7 +1221,8 @@ export function createTimeline({
                 const date = String(dateInput?.value ?? '').trim();
                 const origDate = String(dateInput?.defaultValue ?? '').trim();
                 if (kind === 'auto') {
-                    const delta = Number(itemEl.querySelector('.mh_tl_edelta')?.value);
+                    const deltaRaw = String(itemEl.querySelector('.mh_tl_edelta')?.value ?? '').trim();
+                    const delta = deltaRaw === '' ? NaN : Number(deltaRaw);
                     te.overrides ??= {};
                     te.overrides[id] = {
                         ...(te.overrides[id] ?? {}),

@@ -1340,5 +1340,42 @@ test('buildTimelinePrompt switches header to custom user order in both budgeted 
     assert.ok(nAll.text.includes(chronoHead));
 });
 
+test('formatSeedLine and parseSeedLines disambiguate undated bracket/pipe text from dated seed entries', () => {
+    const prev = [
+        { id: 's1', date: '', text: '[Day 1] Gate opens', pinned: false },
+        { id: 's2', date: 'Day 1', text: 'Gate opens', pinned: true },
+    ];
+    assert.equal(formatSeedLine(prev[0]), '[] [Day 1] Gate opens');
+    assert.equal(formatSeedLine(prev[1]), '[Day 1] Gate opens');
+    assert.equal(formatSeedLine({ date: '', text: 'เหตุการณ์ทั่วไป' }), 'เหตุการณ์ทั่วไป');
+
+    // Deleting line 1 must keep s2 (with its ID and pin), not match s1
+    let created = 0;
+    const keepDated = applySeedLines(prev, formatSeedLine(prev[1]), { replace: true, makeId: () => `new_${++created}` });
+    assert.equal(created, 0);
+    assert.deepEqual(keepDated, [prev[1]]);
+
+    // Deleting line 2 must keep s1 (with its ID and unpinned state)
+    const keepUndated = applySeedLines(prev, formatSeedLine(prev[0]), { replace: true, makeId: () => `new_${++created}` });
+    assert.equal(created, 0);
+    assert.deepEqual(keepUndated, [prev[0]]);
+
+    // Editing undated []-prefixed line keeps date empty and preserves bracketed text
+    assert.deepEqual(parseSeedLines('[] [Day 1] Gate closes'), [{ date: '', text: '[Day 1] Gate closes' }]);
+    assert.deepEqual(parseSeedLines('[] 1. First rule'), [{ date: '', text: '1. First rule' }]);
+    assert.deepEqual(parseSeedLines('- [] [Day 1] Gate closes'), [{ date: '', text: '[Day 1] Gate closes' }]);
+
+    // Pipe collision disambiguation
+    const piped = [
+        { id: 'p1', date: '', text: 'Day 1 | Gate opens', pinned: false },
+        { id: 'p2', date: 'Day 1', text: 'Gate opens', pinned: true },
+    ];
+    assert.equal(formatSeedLine(piped[0]), '[] Day 1 | Gate opens');
+    assert.deepEqual(applySeedLines(piped, formatSeedLine(piped[1]), { replace: true, makeId: () => `new_${++created}` }), [piped[1]]);
+    assert.deepEqual(applySeedLines(piped, formatSeedLine(piped[0]), { replace: true, makeId: () => `new_${++created}` }), [piped[0]]);
+    assert.equal(created, 0);
+});
+
+
 
 

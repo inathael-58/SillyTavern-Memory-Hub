@@ -1657,15 +1657,34 @@ function extractBracketDate(line) {
     return null;
 }
 
+const needsUndatedSeedPrefix = text => (
+    text.startsWith('[')
+    || /^(?:[-*•–—]|\d+[.)])\s*/.test(text)
+    || /^[^|]{1,36}\s*\|\s*.+$/.test(text)
+);
+
 /**
  * Parses user-pasted multi-line timeline text into `{ date, text }` entries.
- * Supports `[date] text` (including nested brackets in `date`), `date | text`, and plain/bulleted lines.
+ * Supports `[] text` (explicit undated), `[date] text` (including nested brackets in `date`),
+ * `date | text`, and plain/bulleted lines.
  */
 export function parseSeedLines(rawText) {
     const out = [];
     for (const rawLine of String(rawText ?? '').split(/\r?\n/)) {
-        const line = rawLine.trim().replace(/^\s*(?:[-*•–—]|\d+[.)])\s*/, '').trim();
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (/^\[\]\s+/.test(trimmed)) {
+            const text = trimmed.replace(/^\[\]\s+/, '').trim();
+            if (text) out.push({ date: '', text: safeSlice(text, 220) });
+            continue;
+        }
+        const line = trimmed.replace(/^\s*(?:[-*•–—]|\d+[.)])\s*/, '').trim();
         if (!line) continue;
+        if (/^\[\]\s+/.test(line)) {
+            const text = line.replace(/^\[\]\s+/, '').trim();
+            if (text) out.push({ date: '', text: safeSlice(text, 220) });
+            continue;
+        }
         const bracketed = extractBracketDate(line);
         let m;
         if (bracketed) {
@@ -1679,12 +1698,16 @@ export function parseSeedLines(rawText) {
     return out;
 }
 
-/** Formats a seed entry as `[date] text` (or `text` if undated) for textarea round-tripping. */
+/**
+ * Formats a seed entry for textarea round-tripping: `[date] text` when dated,
+ * `[] text` when undated and `text` could be misparsed as dated/bulleted, else `text`.
+ */
 export function formatSeedLine(entry) {
     const text = String(entry?.text ?? '').trim();
     if (!text) return '';
     const date = String(entry?.date ?? '').trim();
-    return date ? `[${date}] ${text}` : text;
+    if (date) return `[${date}] ${text}`;
+    return needsUndatedSeedPrefix(text) ? `[] ${text}` : text;
 }
 
 /**
