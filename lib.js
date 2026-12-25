@@ -1730,8 +1730,8 @@ export function formatSeedLine(entry) {
 /**
  * Applies textarea lines onto existing seed entries. When `replace` is true,
  * lines matching `formatSeedLine(prev)` are kept losslessly (preserving id,
- * date, text, and pinned state even with >36-char dates, brackets, or bullets).
- * Known dates containing `[` or `]` are also matched when only the text is edited.
+ * date, text, and pinned state even with >36-char dates, brackets, or bullets);
+ * all other lines are parsed directly with `parseSeedLines`.
  */
 export function applySeedLines(prevEntries, rawText, { replace = false, makeId = () => '' } = {}) {
     const prev = (Array.isArray(prevEntries) ? prevEntries : []).map((x, idx) => ({
@@ -1745,8 +1745,6 @@ export function applySeedLines(prevEntries, rawText, { replace = false, makeId =
         const added = parseSeedLines(rawText).map(x => ({ id: makeId(), date: x.date, text: x.text, pinned: false }));
         return [...prev, ...added];
     }
-    const knownBracketDates = [...new Set(prev.map(p => p.date).filter(d => d && (d.includes('[') || d.includes(']'))))]
-        .sort((a, b) => b.length - a.length);
     const unused = [...prev];
     const next = [];
     for (const rawLine of String(rawText ?? '').split(/\r?\n/)) {
@@ -1758,19 +1756,7 @@ export function applySeedLines(prevEntries, rawText, { replace = false, makeId =
             next.push({ id: match.id, date: match.date, text: match.text, pinned: !!match.pinned });
             continue;
         }
-        let parsedItems = null;
-        for (const d of knownBracketDates) {
-            const prefix = `[${d}] `;
-            if (trimmed.startsWith(prefix)) {
-                const rest = trimmed.slice(prefix.length).trim();
-                if (rest) {
-                    parsedItems = [{ date: safeSlice(d, 120), text: safeSlice(rest, 220) }];
-                    break;
-                }
-            }
-        }
-        if (!parsedItems) parsedItems = parseSeedLines(rawLine);
-        for (const x of parsedItems) {
+        for (const x of parseSeedLines(rawLine)) {
             const matchIdx = unused.findIndex(p => p.date === x.date && p.text === x.text);
             if (matchIdx >= 0) {
                 const [match] = unused.splice(matchIdx, 1);

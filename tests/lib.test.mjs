@@ -1290,9 +1290,12 @@ test('parseSeedLines and applySeedLines preserve nested and unbalanced bracket d
         { id: 's_unbal', date: 'ปี 1] บทนำ', text: 'เริ่มเรื่อง', pinned: true },
     ];
     let created = 0;
+    const editedRaw = prev.map(formatSeedLine).join('\n')
+        .replace('พบจารึกเก่า', 'พบจารึกใหม่')
+        .replace('เริ่มเรื่อง', 'เริ่มเรื่องบทใหม่');
     const edited = applySeedLines(
         prev,
-        '[ยุค [ก่อนประวัติศาสตร์]] พบจารึกใหม่\n[ปี 1] บทนำ] เริ่มเรื่องบทใหม่',
+        editedRaw,
         { replace: true, makeId: () => `new_${++created}` },
     );
     assert.equal(edited.length, 2);
@@ -1405,6 +1408,35 @@ test('formatSeedLine and parseSeedLines escape brackets and backslashes for loss
     // Normal dates stay clean without backslashes
     assert.equal(formatSeedLine({ date: 'Day 1', text: 'Start' }), '[Day 1] Start');
     assert.equal(formatSeedLine({ date: 'ปี 1 ฤดูใบไม้ผลิ', text: 'ออกเดินทาง' }), '[ปี 1 ฤดูใบไม้ผลิ] ออกเดินทาง');
+});
+
+test('applySeedLines does not let another entry date with ] hijack edited seed text', () => {
+    const prev = [
+        { id: 's1', date: 'Day 1] Prologue', text: 'Intro', pinned: true },
+        { id: 's2', date: 'Day 1', text: 'Prologue] Watch begins', pinned: true },
+    ];
+    const loaded = prev.map(formatSeedLine).join('\n');
+    let created = 0;
+
+    // Edit only `begins` -> `ends` on s2
+    const editSecond = applySeedLines(
+        prev,
+        loaded.replace('Watch begins', 'Watch ends'),
+        { replace: true, makeId: () => `new_${++created}` },
+    );
+    assert.equal(editSecond.length, 2);
+    assert.deepEqual(editSecond[0], { id: 's1', date: 'Day 1] Prologue', text: 'Intro', pinned: true });
+    assert.deepEqual(editSecond[1], { id: 'new_1', date: 'Day 1', text: 'Prologue] Watch ends', pinned: false });
+
+    // Edit only `Intro` -> `Intro 2` on s1
+    const editFirst = applySeedLines(
+        prev,
+        loaded.replace('Intro', 'Intro 2'),
+        { replace: true, makeId: () => `new_${++created}` },
+    );
+    assert.equal(editFirst.length, 2);
+    assert.deepEqual(editFirst[0], { id: 'new_2', date: 'Day 1] Prologue', text: 'Intro 2', pinned: false });
+    assert.deepEqual(editFirst[1], { id: 's2', date: 'Day 1', text: 'Prologue] Watch begins', pinned: true });
 });
 
 
