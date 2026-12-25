@@ -1413,6 +1413,7 @@ export function foldTimeline(memories, edits = {}) {
         currentDate,
         hasData,
         entries: finalEntries,
+        chronologicalEntries: entries,
         byMem,
     };
 }
@@ -1469,6 +1470,10 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
         };
     }
 
+    const chrono = Array.isArray(folded.chronologicalEntries) && folded.chronologicalEntries.length === entries.length
+        ? folded.chronologicalEntries
+        : entries;
+
     const useTokens = tokenBudget > 0;
     const estimateStr = s => (useTokens ? Math.ceil(s.length / 2.2) : s.length);
     const lineOf = new Map();
@@ -1482,63 +1487,63 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
     const overhead = estimateStr(header) + estimateStr(sectionHead) + (useTokens ? 20 : 80);
     let remaining = Math.max(0, (useTokens ? tokenBudget : maxChars) - overhead);
 
-    const chosen = new Set();
+    const chosenIds = new Set();
     let pinnedCount = 0;
 
     // 1. Pinned entries (always included, even if over budget)
-    entries.forEach((e, idx) => {
-        if (!e.pinned) return;
-        chosen.add(idx);
+    for (const e of chrono) {
+        if (!e.pinned) continue;
+        chosenIds.add(e.id);
         pinnedCount++;
         remaining = Math.max(0, remaining - costOf(e));
-    });
+    }
 
-    // 2. Newest entries backwards, up to maxRecent while budget allows
+    // 2. Newest entries backwards in real story order, up to maxRecent while budget allows
     let recentCount = 0;
-    for (let idx = entries.length - 1; idx >= 0 && recentCount < maxRecent; idx--) {
-        if (chosen.has(idx)) continue;
-        const c = costOf(entries[idx]);
+    for (let idx = chrono.length - 1; idx >= 0 && recentCount < maxRecent; idx--) {
+        const e = chrono[idx];
+        if (chosenIds.has(e.id)) continue;
+        const c = costOf(e);
         if (c > remaining) continue;
-        chosen.add(idx);
+        chosenIds.add(e.id);
         remaining -= c;
         recentCount++;
     }
 
-    // 3. Query-matched older entries, up to maxRecalled while budget allows
+    // 3. Query-matched older entries (ties broken by newer story position), up to maxRecalled while budget allows
     const recalledIds = [];
     if (query && remaining > 0 && maxRecalled > 0) {
         const qSet = new Set(tokenize(query));
         if (qSet.size > 0) {
             const scored = [];
-            entries.forEach((e, idx) => {
-                if (chosen.has(idx)) return;
+            chrono.forEach((e, idx) => {
+                if (chosenIds.has(e.id)) return;
                 const toks = new Set(tokenize(`${e.date ?? ''} ${e.text ?? ''}`));
                 let score = 0;
                 for (const w of qSet) if (toks.has(w)) score++;
-                if (score > 0) scored.push({ idx, score });
+                if (score > 0) scored.push({ idx, e, score });
             });
             scored.sort((a, b) => (b.score - a.score) || (b.idx - a.idx));
             for (const cand of scored) {
                 if (recalledIds.length >= maxRecalled) break;
-                const c = costOf(entries[cand.idx]);
+                const c = costOf(cand.e);
                 if (c > remaining) continue;
-                chosen.add(cand.idx);
+                chosenIds.add(cand.e.id);
                 remaining -= c;
-                recalledIds.push(entries[cand.idx].id);
+                recalledIds.push(cand.e.id);
             }
         }
     }
 
-    const selectedIdx = [...chosen].sort((a, b) => a - b);
-    const selected = selectedIdx.map(i => entries[i]);
+    const selected = entries.filter(e => chosenIds.has(e.id));
     const omitted = entries.length - selected.length;
 
     const lines = [header];
     if (omitted > 0) {
         const omittedYears = [];
-        entries.forEach((e, idx) => {
-            if (!chosen.has(idx) && e.yearNum > 0) omittedYears.push(e.yearNum);
-        });
+        for (const e of entries) {
+            if (!chosenIds.has(e.id) && e.yearNum > 0) omittedYears.push(e.yearNum);
+        }
         const unit = omitted === 1 ? 'milestone' : 'milestones';
         if (omittedYears.length) {
             const minY = Math.min(...omittedYears);
@@ -1632,8 +1637,8 @@ export function parseSeedLines(rawText) {
         const line = rawLine.trim().replace(/^\s*(?:[-*•–—]|\d+[.)])\s*/, '').trim();
         if (!line) continue;
         let m;
-        if ((m = /^\[([^\]]{1,36})\]\s*(.+)$/.exec(line))) {
-            out.push({ date: m[1].trim(), text: safeSlice(m[2].trim(), 220) });
+        if ((m = /^\[([^\]]{1,120})\]\s*(.+)$/.exec(line))) {
+            out.push({ date: safeSlice(m[1].trim(), 120), text: safeSlice(m[2].trim(), 220) });
         } else if ((m = /^([^|]{1,36})\s*\|\s*(.+)$/.exec(line))) {
             out.push({ date: m[1].trim(), text: safeSlice(m[2].trim(), 220) });
         } else {
@@ -1641,6 +1646,82 @@ export function parseSeedLines(rawText) {
         }
     }
     return out;
+}
+
+/** Formats a seed entry as `[date] text` (or `text` if undated) for textarea round-tripping. */
+export function formatSeedLine(entry) {
+    const text = String(entry?.text ?? '').trim();
+    if (!text) return '';
+    const date = String(entry?.date ?? '').trim();
+    return date ? `[${date}] ${text}` : text;
+}
+
+/**
+ * Applies textarea lines onto existing seed entries. When `replace` is true,
+ * lines matching `formatSeedLine(prev)` are kept losslessly (preserving id,
+ * date, text, and pinned state even with >36-char dates, brackets, or bullets).
+ */
+export function applySeedLines(prevEntries, rawText, { replace = false, makeId = () => '' } = {}) {
+    const prev = (Array.isArray(prevEntries) ? prevEntries : []).map((x, idx) => ({
+        ...x,
+        id: x?.id || `seed_${idx + 1}`,
+        date: String(x?.date ?? '').trim(),
+        text: String(x?.text ?? '').trim(),
+        pinned: !!x?.pinned,
+    }));
+    if (!replace) {
+        const added = parseSeedLines(rawText).map(x => ({ id: makeId(), date: x.date, text: x.text, pinned: false }));
+        return [...prev, ...added];
+    }
+    const unused = [...prev];
+    const next = [];
+    for (const rawLine of String(rawText ?? '').split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        const exactIdx = unused.findIndex(p => trimmed === formatSeedLine(p));
+        if (exactIdx >= 0) {
+            const [match] = unused.splice(exactIdx, 1);
+            next.push({ id: match.id, date: match.date, text: match.text, pinned: !!match.pinned });
+            continue;
+        }
+        for (const x of parseSeedLines(rawLine)) {
+            const matchIdx = unused.findIndex(p => p.date === x.date && p.text === x.text);
+            if (matchIdx >= 0) {
+                const [match] = unused.splice(matchIdx, 1);
+                next.push({ id: match.id, date: x.date, text: x.text, pinned: !!match.pinned });
+            } else {
+                next.push({ id: makeId(), date: x.date, text: x.text, pinned: false });
+            }
+        }
+    }
+    return next;
+}
+
+/**
+ * Swaps two visible entry IDs in a Tier B custom order array while keeping
+ * hidden (non-visible) IDs at their existing slots and appending any newly
+ * visible unindexed IDs at the end before swapping.
+ */
+export function swapTimelineOrder(existingOrder, visibleIds, idA, idB) {
+    const base = [];
+    const seen = new Set();
+    for (const id of Array.isArray(existingOrder) ? existingOrder : []) {
+        if (typeof id === 'string' && id && !seen.has(id)) {
+            seen.add(id);
+            base.push(id);
+        }
+    }
+    for (const id of Array.isArray(visibleIds) ? visibleIds : []) {
+        if (typeof id === 'string' && id && !seen.has(id)) {
+            seen.add(id);
+            base.push(id);
+        }
+    }
+    const a = base.indexOf(idA);
+    const b = base.indexOf(idB);
+    if (a < 0 || b < 0 || a === b) return null;
+    [base[a], base[b]] = [base[b], base[a]];
+    return base;
 }
 
 /**

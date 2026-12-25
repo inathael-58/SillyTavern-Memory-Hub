@@ -1,4 +1,4 @@
-import { arcUnits, buildTimelinePrompt, DEFAULT_CALENDAR, effectiveTimelineSendAll, foldTimeline, formatElapsed, parseSeedLines, safeSlice, splitDays } from './lib.js';
+import { applySeedLines, arcUnits, buildTimelinePrompt, DEFAULT_CALENDAR, effectiveTimelineSendAll, foldTimeline, formatElapsed, formatSeedLine, safeSlice, splitDays, swapTimelineOrder } from './lib.js';
 import { ctx, saveSettings, saveState, settings, state } from './memory-storage.js';
 
 export const TL_BATCH = 10;
@@ -244,6 +244,20 @@ export function createTimeline({
             te.seed.entries.forEach((se, idx) => {
                 if (se && !se.id) se.id = seedEntryId(se, idx);
             });
+        };
+
+        const initialOrderIds = st => {
+            const edits = effectiveTimelineEdits(st);
+            const ovs = edits.overrides;
+            const hasHidden = ovs && Object.values(ovs).some(v => v?.hidden);
+            if (!hasHidden) return timelineState(st).entries.map(x => x.id);
+            const unhidden = {};
+            for (const [k, v] of Object.entries(ovs)) {
+                if (!v?.hidden) { unhidden[k] = v; continue; }
+                const { hidden: _drop, ...rest } = v;
+                unhidden[k] = rest;
+            }
+            return foldTimeline(arcUnits(st), { ...edits, overrides: unhidden, customOrderEnabled: false }).entries.map(x => x.id);
         };
 
         const renderPlacementOptions = (st, { afterMemId = null, beforeStart = false } = {}) => {
@@ -789,7 +803,7 @@ export function createTimeline({
                 if (!ok) return;
                 ensureSeedIds(te);
                 if (!Array.isArray(te.order) || !te.order.length) {
-                    te.order = timelineState(st).entries.map(x => x.id);
+                    te.order = initialOrderIds(st);
                 }
                 te.customOrderEnabled = true;
                 saveState(); refreshUi(); draw();
@@ -808,9 +822,7 @@ export function createTimeline({
             if (t.closest('.mh_tl_seed_load')) {
                 const entries = st.timelineEdits?.seed?.entries ?? [];
                 if (!entries.length) { toast.info('ยังไม่มีรายการตั้งต้นเดิม'); return; }
-                const lines = entries
-                    .filter(x => String(x?.text ?? '').trim())
-                    .map(x => (String(x.date ?? '').trim() ? `[${String(x.date).trim()}] ${String(x.text).trim()}` : String(x.text).trim()));
+                const lines = entries.map(formatSeedLine).filter(Boolean);
                 const ta = panelEl.querySelector('.mh_tl_slines');
                 const chk = panelEl.querySelector('.mh_tl_sreplace');
                 if (ta) ta.value = lines.join('\n');
@@ -826,18 +838,7 @@ export function createTimeline({
                 const prevEntries = (Array.isArray(te.seed?.entries) ? te.seed.entries : []).map((x, idx) => ({ ...x, id: seedEntryId(x, idx) }));
                 const rawLines = panelEl.querySelector('.mh_tl_slines')?.value ?? '';
                 const replace = !!panelEl.querySelector('.mh_tl_sreplace')?.checked;
-                const unused = replace ? [...prevEntries] : [];
-                const parsedLines = parseSeedLines(rawLines).map(x => {
-                    if (replace) {
-                        const matchIdx = unused.findIndex(p => String(p.date ?? '').trim() === x.date && String(p.text ?? '').trim() === x.text);
-                        if (matchIdx >= 0) {
-                            const [match] = unused.splice(matchIdx, 1);
-                            return { id: match.id, date: x.date, text: x.text, pinned: !!match.pinned };
-                        }
-                    }
-                    return { id: uid(), date: x.date, text: x.text, pinned: false };
-                });
-                const nextEntries = replace ? parsedLines : [...prevEntries, ...parsedLines];
+                const nextEntries = applySeedLines(prevEntries, rawLines, { replace, makeId: uid });
                 if (replace && Array.isArray(te.order)) {
                     const nextSeedIds = new Set(nextEntries.map(x => x.id));
                     const removedSeedIds = new Set(prevEntries.map(x => x.id).filter(id => !nextSeedIds.has(id)));
@@ -885,8 +886,10 @@ export function createTimeline({
                     const id = row.dataset.id;
                     const kind = row.dataset.kind;
                     const orig = byId.get(id);
+                    const dateInput = row.querySelector('.mh_tl_bedit_date');
                     const text = String(row.querySelector('.mh_tl_bedit_text')?.value ?? '').trim();
-                    const date = String(row.querySelector('.mh_tl_bedit_date')?.value ?? '').trim();
+                    const date = String(dateInput?.value ?? '').trim();
+                    const origDate = String(dateInput?.defaultValue ?? orig?.date ?? '').trim();
                     if (kind === 'auto') {
                         const prev = te.overrides?.[id] ?? {};
                         const next = { ...prev };
@@ -915,13 +918,22 @@ export function createTimeline({
                         }
                     } else if (kind === 'manual') {
                         const u = (te.manual ?? []).find(x => x.id === id);
-                        if (u) { u.text = safeSlice(text, 220); u.date = safeSlice(date, 120); count++; }
+                        if (u) {
+                            const origText = String(orig?.text ?? u.text ?? '').trim();
+                            let touched = false;
+                            if (text && text !== origText) { u.text = safeSlice(text, 220); touched = true; }
+                            if (date !== origDate) { u.date = safeSlice(date, 120); touched = true; }
+                            if (touched) count++;
+                        }
                     } else if (kind === 'seed') {
                         const si = findSeedIdx(te, id);
                         if (si >= 0) {
-                            te.seed.entries[si].text = safeSlice(text, 220);
-                            te.seed.entries[si].date = safeSlice(date, 120);
-                            count++;
+                            const se = te.seed.entries[si];
+                            const origText = String(orig?.text ?? se.text ?? '').trim();
+                            let touched = false;
+                            if (text && text !== origText) { se.text = safeSlice(text, 220); touched = true; }
+                            if (date !== origDate) { se.date = safeSlice(date, 120); touched = true; }
+                            if (touched) count++;
                         }
                     }
                 }
@@ -1098,12 +1110,10 @@ export function createTimeline({
                     const fPos = filtered.findIndex(x => x.id === id);
                     const neighbor = filtered[fPos + dir];
                     if (fPos >= 0 && neighbor) {
-                        const fullOrder = folded.entries.map(x => x.id);
-                        const a = fullOrder.indexOf(id);
-                        const b = fullOrder.indexOf(neighbor.id);
-                        if (a >= 0 && b >= 0) {
-                            [fullOrder[a], fullOrder[b]] = [fullOrder[b], fullOrder[a]];
-                            te.order = fullOrder;
+                        const baseOrder = Array.isArray(te.order) && te.order.length ? te.order : initialOrderIds(st);
+                        const nextOrder = swapTimelineOrder(baseOrder, folded.entries.map(x => x.id), id, neighbor.id);
+                        if (nextOrder) {
+                            te.order = nextOrder;
                             saveState(); refreshUi(); draw();
                         }
                     }
@@ -1161,8 +1171,10 @@ export function createTimeline({
             }
             if (t.closest('.mh_tl_edit_cancel')) { editingId = null; draw(); return; }
             if (t.closest('.mh_tl_edit_save')) {
+                const dateInput = itemEl.querySelector('.mh_tl_edate');
                 const text = String(itemEl.querySelector('.mh_tl_etext')?.value ?? '').trim();
-                const date = String(itemEl.querySelector('.mh_tl_edate')?.value ?? '').trim();
+                const date = String(dateInput?.value ?? '').trim();
+                const origDate = String(dateInput?.defaultValue ?? '').trim();
                 if (kind === 'auto') {
                     const delta = Number(itemEl.querySelector('.mh_tl_edelta')?.value);
                     te.overrides ??= {};
@@ -1176,7 +1188,7 @@ export function createTimeline({
                     const u = (te.manual ?? []).find(x => x.id === id);
                     if (u) {
                         u.text = safeSlice(text, 220);
-                        u.date = safeSlice(date, 120);
+                        if (date !== origDate) u.date = safeSlice(date, 120);
                         const slot = itemEl.querySelector('.mh_tl_eafter')?.value ?? '';
                         if (slot === '__before__') {
                             u.beforeStart = true;
