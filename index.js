@@ -28,7 +28,7 @@
  * Profiles); when one fails, times out or answers empty, the next is tried.
  */
 
-import { ageTag, applyLore, arcBounds, arcUnits, blockKind, buildTimelinePrompt, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, foldTimeline, formatElapsed, formatTimelineLine, parseCastBatch, parseElapsed, parseTimeBatch, pruneTimelineEdits, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
+import { ageTag, applyLore, arcBounds, arcUnits, blockKind, buildTimelinePrompt, carriedVariables, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, effectiveTimelineSendAll, foldTimeline, formatElapsed, formatTimelineLine, parseCastBatch, parseElapsed, parseTimeBatch, pruneTimelineEdits, clampCut, placeMatch, cleanKeys, cleanText, estimateArcs, foldCast, loreIndex, matchCast, sceneCast, findGaps, hasSegmenter, isComplete, isHiddenStory, nextChunk, safeSlice, savedBlocks, shouldSkipReconcile, stripLoneSurrogates, normalizeArcs, parseArc, parseMany, parseSummary, planArcStep, positionalIndex, promptIndex, rankMemories } from './lib.js';
 import { installThemePalette } from './theme-palette.js';
 import { ctx, DEFAULTS, MODULE, PRESET_SRC, saveSettings, saveState, settings, state } from './memory-storage.js';
 import { createTimeline, TL_BATCH, timelinePendingArcs, timelinePendingMemories, timelineWindowText } from './timeline.js';
@@ -36,7 +36,7 @@ import { buildCastBackfillPrompt, buildTimelineBackfillPrompt, allModules, BUILT
 
 const isBuiltinSource = id => id === 'main' || id === PRESET_SRC;
 const LOG = '[MemoryHub]';
-const VERSION = '2.7.0'; // keep in sync with manifest.json (tests/version.test.mjs checks)
+const VERSION = '2.8.0'; // keep in sync with manifest.json (tests/version.test.mjs checks)
 const KEY_OVERVIEW = 'memory_hub_overview';
 const KEY_RECALL = 'memory_hub_recall';
 const KEY_CAST = 'memory_hub_cast';
@@ -663,7 +663,7 @@ const {
     timelineState, timelineAskEntry, mergeTimelineEdits, timelineClockLine, openTimeline,
 } = createTimeline({
     activeModules, resolveModules, setBotModules,
-    runTimelineBackfill, refreshUi, getSentIds: () => lastInjection?.timeline?.sentIds,
+    runTimelineBackfill, refreshUi, getSentIds: () => lastInjection?.timeline?.sentIds, countTokens,
     clampInt, copyOf, esc, toast, uid,
 });
 
@@ -2252,15 +2252,21 @@ async function intercept(chat, _contextSize, _abort, type) {
     if (cast.aliases.length) query += `\n${cast.aliases.join(' ')}`;
 
     // 3b. story clock & append-only timeline (active only when bot uses the `time` module)
-    let tlInfo = { text: '', tokens: 0, sentIds: [], sentCount: 0, totalCount: 0, omitted: 0, clockLine: '' };
+    let tlInfo = { text: '', tokens: 0, sentIds: [], sentCount: 0, totalCount: 0, omitted: 0, clockLine: '', sendAll: false };
     if (timelineOn()) {
         const folded = timelineState(st);
         if (folded?.hasData) {
-            const costs = new Map();
-            for (const e of folded.entries) {
-                costs.set(e.id, await countTokens(formatTimelineLine(e)));
+            const sendAll = effectiveTimelineSendAll(st, s);
+            let tl;
+            if (sendAll) {
+                tl = buildTimelinePrompt(folded, { query, tokenBudget: s.timelineBudget, sendAll: true });
+            } else {
+                const costs = new Map();
+                for (const e of folded.entries) {
+                    costs.set(e.id, await countTokens(formatTimelineLine(e)));
+                }
+                tl = buildTimelinePrompt(folded, { query, tokenBudget: s.timelineBudget, costs });
             }
-            const tl = buildTimelinePrompt(folded, { query, tokenBudget: s.timelineBudget, costs });
             if (tl.text) place(KEY_TIMELINE, tl.text, s.recallPosition, s.recallDepth);
             tlInfo = {
                 text: tl.text,
@@ -2270,6 +2276,7 @@ async function intercept(chat, _contextSize, _abort, type) {
                 totalCount: folded.entries.length,
                 omitted: tl.omitted,
                 clockLine: timelineClockLine(st),
+                sendAll,
             };
         }
     }
@@ -2716,6 +2723,8 @@ async function buildExport({ withSource = false } = {}) {
         startDate: foldedTl.startDate,
         currentDate: foldedTl.currentDate,
         calendar: foldedTl.calendar,
+        sendAll: effectiveTimelineSendAll(st, s),
+        customOrder: st.timelineEdits?.customOrderEnabled === true,
         entries: foldedTl.entries,
     } : null;
     return {
@@ -2782,6 +2791,8 @@ function exportMarkdown(x) {
         lines.push(`- เวลาที่ผ่านไป: ${formatElapsed(ts.totalDays, { lang: 'th', calendar: ts.calendar })} (วันที่ ${ts.dayNum})`);
         if (ts.currentDate) lines.push(`- วันที่ในเรื่องปัจจุบัน: ${ts.currentDate}`);
         if (ts.startDate) lines.push(`- เริ่มเรื่อง: ${ts.startDate}`);
+        if (ts.sendAll) lines.push('- โหมดการส่ง: ส่งไทม์ไลน์ทั้งหมดทุกเทิร์น');
+        if (ts.customOrder) lines.push('- ลำดับรายการ: เรียงลำดับอิสระ (ขั้นสูง)');
         if (ts.entries?.length) {
             lines.push('');
             for (const e of ts.entries) {
@@ -3157,6 +3168,8 @@ function renderSettings() {
             </select></label>
           <small id="mh_tlevery_hint" class="mh_hint"></small>
           ${numberRow('mh_tlbudget', 'งบโทเคนไทม์ไลน์ต่อเทิร์น', 'งบโทเคนสำหรับนาฬิกาเรื่องและรายการไทม์ไลน์ที่ส่งทุกเทิร์น (ปักหมุด → ล่าสุด → ดึงตามบริบท)', 100, 4000)}
+          <small id="mh_tlbudget_hint" class="mh_hint mh_hidden"></small>
+          <label class="checkbox_label"><input type="checkbox" id="mh_tl_sendall"> ส่งไทม์ไลน์ทั้งหมดทุกเทิร์น (ไม่จำกัดงบโทเคน)</label>
           <div class="mh_tl_calrow">
             ${numberRow('mh_tldpm', 'วันต่อเดือน', 'จำนวนวันต่อ 1 เดือน (ค่าเริ่มต้น 30)', 1, 1000)}
             ${numberRow('mh_tldpy', 'วันต่อปี', 'จำนวนวันต่อ 1 ปี (ค่าเริ่มต้น 365)', 1, 100000)}
@@ -3260,6 +3273,22 @@ function renderSettings() {
     bindCheck('#mh_tl', 'timelineEnabled');
     $('#mh_tlevery').val(String(s.timelineEvery)).on('change', function () { s.timelineEvery = clampInt(this.value, 0, 20, DEFAULTS.timelineEvery); saveSettings(); refreshUi(); });
     bindNum('#mh_tlbudget', 'timelineBudget', 100, 4000);
+    $('#mh_tl_sendall').on('change', async function () {
+        if (this.checked) {
+            const { POPUP_TYPE } = ctx();
+            const box = document.createElement('div');
+            box.className = 'mh_carry';
+            box.innerHTML = `
+          <h3><i class="fa-solid fa-triangle-exclamation"></i> เปิดส่งไทม์ไลน์ทั้งหมดทุกเทิร์น?</h3>
+          <p>ทุกเหตุการณ์ในไทม์ไลน์จะถูกส่งเข้า prompt ทุกเทิร์นโดยไม่จำกัดงบโทเคน</p>
+          <small>ยิ่งแชทยาวขึ้น การใช้โทเคนและค่าใช้จ่าย API จะสูงขึ้นเรื่อย ๆ และอาจเบียดพื้นที่ข้อความหรือความจำส่วนอื่น (สามารถปิดแยกเฉพาะแชทได้ในหน้าไทม์ไลน์)</small>`;
+            const ok = await ctx().callGenericPopup(box, POPUP_TYPE.CONFIRM, '', { okButton: 'เปิดใช้งาน', cancelButton: 'ยกเลิก' });
+            if (!ok) { this.checked = false; return; }
+        }
+        s.timelineSendAll = this.checked;
+        saveSettings();
+        refreshUi();
+    });
     bindNum('#mh_tldpm', 'timelineDaysPerMonth', 1, 1000);
     bindNum('#mh_tldpy', 'timelineDaysPerYear', 1, 100000);
     bindNum('#mh_qdepth', 'queryDepth', 1, 20);
@@ -3500,6 +3529,12 @@ function refreshUi() {
                 ? `ทุกก้อนความจำ ≈ ทุก ${s.chunkSize} ข้อความ · เกาะรอบสรุปเดิม ไม่เรียก API เพิ่ม`
                 : `ทุก ${s.timelineEvery} ก้อน ≈ ทุก ${s.timelineEvery * s.chunkSize} ข้อความ · เกาะรอบสรุปเดิม ไม่เรียก API เพิ่ม`,
     );
+    const tlAll = !!s.timelineSendAll;
+    $('#mh_tl_sendall').prop('checked', tlAll);
+    $('#mh_tlbudget').prop('disabled', tlAll).closest('.mh_row').toggleClass('mh_tl_dim', tlAll);
+    $('#mh_tlbudget_hint')
+        .text('งบโทเคนถูกข้ามขณะที่เปิด “ส่งไทม์ไลน์ทั้งหมด” (ยกเว้นแชทที่ตั้งปิดไว้เฉพาะแชท)')
+        .toggleClass('mh_hidden', !tlAll);
     $('#mh_other_chat').prop({ checked: !!st?.withOther, disabled: !st });
     $('#mh_off_bot').prop({ checked: !!st && botOff(), disabled: !st });
     $('#mh_off_botname').text(st ? `(${botName()}${currentChar() ? ' · เป็นแท็ก memhub-off บนการ์ด' : ''})` : '');
@@ -3708,13 +3743,13 @@ async function showLastInjection() {
     const html = `<div class="mh_preview">
       <h3>สิ่งที่ Memory Hub ใส่ใน prompt ล่าสุด</h3>
       <p>ไม่ส่งข้อความที่สรุปแล้ว <b>${li.trimmed}</b> ข้อความ (${li.trimmedTokens === null ? 'กำลังนับโทเคน…' : `~${li.trimmedTokens} โทเคน`}) ·
-         เรื่องย่อ <b>${li.overviewTokens}</b> โทเคน · ความจำที่ดึง <b>${li.recallTokens}</b> โทเคน${li.cast?.text ? ` · การ์ดตัวละคร <b>${li.cast.tokens}</b> โทเคน` : ''}${li.timeline?.text ? ` · ไทม์ไลน์ <b>${li.timeline.tokens}</b> โทเคน` : ''}</p>
+         เรื่องย่อ <b>${li.overviewTokens}</b> โทเคน · ความจำที่ดึง <b>${li.recallTokens}</b> โทเคน${li.cast?.text ? ` · การ์ดตัวละคร <b>${li.cast.tokens}</b> โทเคน` : ''}${li.timeline?.text ? ` · ไทม์ไลน์ <b>${li.timeline.tokens}</b> โทเคน${li.timeline.sendAll ? ' (ส่งทั้งหมด)' : ''}` : ''}</p>
       ${rows ? `<h4>ความจำและภาคที่ถูกเลือก (เหตุผล)</h4><ul>${rows}</ul>` : ''}
       ${castRows}
       ${li.overviewText ? `<h4>เรื่องย่อ</h4><pre>${esc(li.overviewText)}</pre>` : ''}
       ${li.recallText ? `<h4>ความจำ</h4><pre>${esc(li.recallText)}</pre>` : ''}
       ${li.cast?.text ? `<h4>การ์ดตัวละคร</h4><pre>${esc(li.cast.text)}</pre>` : ''}
-      ${li.timeline?.text ? `<h4>นาฬิกาเรื่อง &amp; ไทม์ไลน์</h4><pre>${esc(li.timeline.text)}</pre>` : ''}
+      ${li.timeline?.text ? `<h4>นาฬิกาเรื่อง &amp; ไทม์ไลน์${li.timeline.sendAll ? ' (โหมดส่งทั้งหมด)' : ''}</h4><pre>${esc(li.timeline.text)}</pre>` : ''}
     </div>`;
     await new Popup(html, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true }).show();
 }

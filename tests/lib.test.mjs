@@ -1,8 +1,9 @@
 // Run: node --test tests/*.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageTag, agoText, applyLore, buildTimelinePrompt, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, DEFAULT_CALENDAR, editDistance, foldTimeline, formatElapsed, formatTimelineLine, parseCastBatch, parseElapsed, parseSeedLines, parseTimeBatch, pruneTimelineEdits, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, shouldSkipReconcile, splitDays, stripLoneSurrogates, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, takeTime, tokenize } from '../lib.js';
+import { ageTag, agoText, applyLore, applySeedLines, buildTimelinePrompt, carriedVariables, arcBounds, castCardText, castHasText, castKey, castLoreEntry, castStatus, castSuggestions, cleanText, DEFAULT_CALENDAR, editDistance, effectiveTimelineSendAll, foldTimeline, formatElapsed, formatSeedLine, formatTimelineLine, parseCastBatch, parseElapsed, parseSeedLines, parseTimeBatch, pruneTimelineEdits, clampCut, estimateArcs, foldCast, hashText, isComplete, loreIndex, matchCast, placeMatch, safeSlice, sceneCast, shouldSkipReconcile, splitDays, stripLoneSurrogates, swapTimelineOrder, normalizeArcs, parseArc, parseCastLine, parseSummary, planArcStep, rankMemories, takeCast, takeTime, tokenize } from '../lib.js';
 import { buildCastBackfillPrompt, buildOverviewRule, buildPrompt, buildTimelineBackfillPrompt, BUILTIN_MODULES, modulesFromTags, timelineRule } from '../modules.js';
+import { createTimeline } from '../timeline.js';
 
 // ---------------------------------------------------------------- rankMemories: same answers as 1.13, faster
 
@@ -1054,3 +1055,390 @@ test('modules.js timelineRule, buildPrompt, buildOverviewRule, and buildTimeline
     const bfMems = buildTimelineBackfillPrompt({ fromArcs: false });
     assert.match(bfMems, /MEMORIES below/);
 });
+
+// ---------------------------------------------------------------- timeline v2.8: sendAll, Tier B ordering, order pruning, merge
+
+test('effectiveTimelineSendAll resolves per-chat override > global setting > false', () => {
+    assert.equal(effectiveTimelineSendAll(null, null), false);
+    assert.equal(effectiveTimelineSendAll({}, {}), false);
+    assert.equal(effectiveTimelineSendAll({}, { timelineSendAll: true }), true);
+    assert.equal(effectiveTimelineSendAll({ timelineEdits: {} }, { timelineSendAll: true }), true);
+    assert.equal(effectiveTimelineSendAll({ timelineEdits: { sendAll: false } }, { timelineSendAll: true }), false);
+    assert.equal(effectiveTimelineSendAll({ timelineEdits: { sendAll: true } }, { timelineSendAll: false }), true);
+    assert.equal(effectiveTimelineSendAll({ timelineEdits: { sendAll: undefined } }, { timelineSendAll: true }), true);
+    assert.equal(effectiveTimelineSendAll({ timelineEdits: { sendAll: 'yes' } }, { timelineSendAll: false }), false);
+});
+
+test('buildTimelinePrompt supports sendAll: true without omitting entries while keeping default behavior untouched', () => {
+    const mems = Array.from({ length: 16 }, (_, i) => ({
+        id: `m${i + 1}`,
+        time: {
+            elapsed: '+30d',
+            date: `เดือน ${i + 1}`,
+            entry: `เหตุการณ์สำคัญที่ ${i + 1} ของเรื่องยาว`,
+        },
+    }));
+    const folded = foldTimeline(mems, { overrides: { m2: { pinned: true }, m10: { pinned: true } } });
+
+    const budgeted = buildTimelinePrompt(folded, { tokenBudget: 200, maxRecent: 2, maxRecalled: 1, sendAll: false });
+    assert.ok(budgeted.omitted > 0);
+    assert.match(budgeted.text, /\[Earlier timeline archived:/);
+
+    const all = buildTimelinePrompt(folded, { tokenBudget: 50, maxChars: 10, maxRecent: 1, maxRecalled: 1, query: 'สำคัญ', sendAll: true });
+    assert.equal(all.omitted, 0);
+    assert.equal(all.pinnedCount, 2);
+    assert.deepEqual(all.recalledIds, []);
+    assert.deepEqual(all.sentIds, mems.map(m => m.id));
+    assert.doesNotMatch(all.text, /\[Earlier timeline archived:/);
+    assert.match(all.text, /^\[Story Clock — Elapsed since start:/);
+    assert.match(all.text, /\[Timeline \(chronological; newer entries reflect later events\)\]/);
+    for (const m of mems) assert.ok(all.text.includes(m.time.entry));
+
+    const emptyFolded = foldTimeline([], { seed: { years: 1, currentDate: 'ปี 2' } });
+    const emptyAll = buildTimelinePrompt(emptyFolded, { sendAll: true });
+    assert.equal(emptyAll.text, emptyAll.header);
+    assert.deepEqual(emptyAll.sentIds, []);
+    assert.equal(emptyAll.omitted, 0);
+});
+
+test('foldTimeline applies Tier B custom order only when enabled without altering Story Clock math', () => {
+    const mems = [
+        { id: 'm1', start: 0, end: 19, time: { elapsed: '+10d', date: 'วันที่ 10', entry: 'เหตุการณ์ A' } },
+        { id: 'm2', start: 20, end: 39, time: { elapsed: '+20d', date: 'วันที่ 30', entry: 'เหตุการณ์ B' } },
+        { id: 'm3', start: 40, end: 59, time: { elapsed: '+30d', date: 'วันที่ 60', entry: 'เหตุการณ์ C' } },
+        { id: 'm4', start: 60, end: 79, time: { elapsed: '+5d', date: 'วันที่ 65', entry: 'เหตุการณ์ D (ซ่อน)' } },
+    ];
+    const baseEdits = {
+        seed: { years: 0, months: 0, days: 5, entries: [{ id: 's1', date: 'ก่อนเริ่ม', text: 'ปูมหลัง' }] },
+        overrides: { m4: { hidden: true } },
+        manual: [{ id: 'u1', afterMemId: 'm1', text: 'แทรกหลัง A' }],
+    };
+
+    const natural = foldTimeline(mems, baseEdits);
+    assert.deepEqual(natural.entries.map(e => e.id), ['s1', 'm1', 'u1', 'm2', 'm3']);
+
+    // Stale order while customOrderEnabled is false must be ignored
+    const disabled = foldTimeline(mems, { ...baseEdits, customOrderEnabled: false, order: ['m3', 'm2', 's1'] });
+    assert.deepEqual(disabled.entries.map(e => e.id), ['s1', 'm1', 'u1', 'm2', 'm3']);
+
+    // Tier B ON: reorders listed entries, ignores unknown/hidden/duplicate IDs, appends unindexed live entries (m2)
+    const custom = foldTimeline(mems, {
+        ...baseEdits,
+        customOrderEnabled: true,
+        order: ['m3', 'unknown_id', 'm4', 'u1', 'm3', 's1', 'm1'],
+    });
+    assert.deepEqual(custom.entries.map(e => e.id), ['m3', 'u1', 's1', 'm1', 'm2']);
+
+    // Story Clock math and per-entry badges are completely unchanged
+    assert.equal(custom.totalDays, natural.totalDays);
+    assert.equal(custom.dayNum, natural.dayNum);
+    assert.equal(custom.currentDate, natural.currentDate);
+    assert.deepEqual([...custom.byMem.entries()], [...natural.byMem.entries()]);
+    const natById = new Map(natural.entries.map(e => [e.id, e]));
+    for (const e of custom.entries) {
+        const ref = natById.get(e.id);
+        assert.equal(e.atDays, ref.atDays);
+        assert.equal(e.yearNum, ref.yearNum);
+        assert.equal(e.dayNum, ref.dayNum);
+    }
+});
+
+test('pruneTimelineEdits prunes dead/duplicate order IDs while preserving live seed, manual, memory IDs, and flags', () => {
+    const edits = {
+        sendAll: true,
+        customOrderEnabled: true,
+        seed: { entries: [{ id: 's1', text: 'seed 1' }, { text: 'legacy seed 2' }] },
+        manual: [
+            { id: 'u1', afterMemId: 'm1', text: 'keep anchored' },
+            { id: 'u2', afterMemId: 'm_dead', text: 'drop anchored' },
+            { id: 'u3', afterMemId: null, text: 'keep tail' },
+        ],
+        order: ['m_dead', 's1', 'seed_2', 'u1', 'u2', 'm1', 'u3', 'unknown', 's1'],
+    };
+
+    const pruned = pruneTimelineEdits(edits, new Set(['m1']));
+    assert.equal(pruned.changed, true);
+    assert.equal(pruned.edits.sendAll, true);
+    assert.equal(pruned.edits.customOrderEnabled, true);
+    assert.deepEqual(pruned.edits.manual.map(u => u.id), ['u1', 'u3']);
+    assert.deepEqual(pruned.edits.order, ['s1', 'seed_2', 'u1', 'm1', 'u3']);
+    assert.equal(pruneTimelineEdits(pruned.edits, new Set(['m1'])).changed, false);
+});
+
+test('mergeTimelineEdits preserves target flags and remaps order across idMap, manual uids, and seed IDs', () => {
+    let seq = 0;
+    const { mergeTimelineEdits } = createTimeline({
+        activeModules: () => [],
+        resolveModules: () => ({ ids: [] }),
+        setBotModules: () => false,
+        runTimelineBackfill: async () => {},
+        refreshUi: () => {},
+        getSentIds: () => [],
+        countTokens: async s => s.length,
+        clampInt: (v, lo, hi, d) => Math.max(lo, Math.min(hi, Number(v) || d)),
+        copyOf: v => structuredClone(v),
+        esc: s => String(s),
+        toast: { ok() {}, warn() {}, info() {}, err() {} },
+        uid: () => `new_${++seq}`,
+    });
+
+    const idMap = new Map([['old_m1', 'new_m1']]);
+    const st1 = {};
+    mergeTimelineEdits(st1, {
+        sendAll: true,
+        customOrderEnabled: true,
+        seed: { entries: [{ id: 's1', text: 'seed 1' }] },
+        manual: [{ id: 'old_u1', afterMemId: 'old_m1', text: 'note 1' }],
+        order: ['old_u1', 's1', 'old_m1', 's1', 'missing_id'],
+    }, idMap);
+    assert.equal(st1.timelineEdits.sendAll, true);
+    assert.equal(st1.timelineEdits.customOrderEnabled, true);
+    assert.deepEqual(st1.timelineEdits.order, ['new_1', 's1', 'new_m1']);
+
+    // Existing explicit flags and non-empty order on target must NOT be overwritten
+    const st2 = { timelineEdits: { sendAll: false, customOrderEnabled: false, order: ['keep_me'] } };
+    mergeTimelineEdits(st2, {
+        sendAll: true,
+        customOrderEnabled: true,
+        order: ['old_m1'],
+    }, idMap);
+    assert.equal(st2.timelineEdits.sendAll, false);
+    assert.equal(st2.timelineEdits.customOrderEnabled, false);
+    assert.deepEqual(st2.timelineEdits.order, ['keep_me']);
+});
+
+test('parseSeedLines, formatSeedLine, and applySeedLines round-trip long dates, brackets, and leading bullets losslessly', () => {
+    const longDate = 'ปีที่ 12 เดือนเหมันต์ที่ยาวมากเพื่อทดสอบการตัดคำในวงเล็บเกิน 36 ตัวอักษร';
+    assert.ok(longDate.length > 36 && longDate.length <= 120);
+    const parsedLong = parseSeedLines(`[${longDate}] เปิดผนึกโบราณ`);
+    assert.deepEqual(parsedLong, [{ date: longDate, text: 'เปิดผนึกโบราณ' }]);
+
+    const prev = [
+        { id: 's_long', date: longDate, text: 'เปิดผนึกโบราณ', pinned: true },
+        { id: 's_bracket', date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกเก่า', pinned: true },
+        { id: 's_num', date: '', text: '1. กฎข้อแรกของสำนัก', pinned: false },
+    ];
+    let created = 0;
+    const raw = prev.map(formatSeedLine).join('\n');
+    const next = applySeedLines(prev, raw, { replace: true, makeId: () => `new_${++created}` });
+    assert.equal(created, 0);
+    assert.deepEqual(next, prev);
+
+    // Reordering lines keeps IDs and pins; editing a line allocates a new ID
+    const edited = applySeedLines(prev, `${formatSeedLine(prev[2])}\n${formatSeedLine(prev[0])}\n[ปีใหม่] เหตุการณ์ใหม่`, { replace: true, makeId: () => `new_${++created}` });
+    assert.equal(edited.length, 3);
+    assert.deepEqual(edited[0], prev[2]);
+    assert.deepEqual(edited[1], prev[0]);
+    assert.deepEqual(edited[2], { id: 'new_1', date: 'ปีใหม่', text: 'เหตุการณ์ใหม่', pinned: false });
+});
+
+test('buildTimelinePrompt selects newest and recall ties by real chronological order even under Tier B custom order', () => {
+    const mems = [
+        { id: 'm1', start: 0, end: 19, time: { elapsed: '+1d', date: 'วัน 1', entry: 'เหตุการณ์เก่าสุด' } },
+        { id: 'm2', start: 20, end: 39, time: { elapsed: '+1d', date: 'วัน 2', entry: 'เหตุการณ์กลางเรื่อง' } },
+        { id: 'm3', start: 40, end: 59, time: { elapsed: '+1d', date: 'วัน 3', entry: 'เหตุการณ์ล่าสุดจริง' } },
+    ];
+    // Move oldest (m1) to the end of display order
+    const folded = foldTimeline(mems, { customOrderEnabled: true, order: ['m2', 'm3', 'm1'] });
+    const costs = new Map(folded.entries.map(e => [e.id, 30]));
+    const oneEntry = buildTimelinePrompt(folded, { tokenBudget: 130, maxRecent: 1, maxRecalled: 0, costs });
+    assert.deepEqual(oneEntry.sentIds, ['m3']);
+
+    // Pin m1 and allow 1 recent (m3): picks m3 as newest, emits in custom display order ['m3', 'm1']
+    const foldedPinned = foldTimeline(mems, {
+        customOrderEnabled: true,
+        order: ['m2', 'm3', 'm1'],
+        overrides: { m1: { pinned: true } },
+    });
+    const twoEntries = buildTimelinePrompt(foldedPinned, { tokenBudget: 160, maxRecent: 1, maxRecalled: 0, costs });
+    assert.deepEqual(twoEntries.sentIds, ['m3', 'm1']);
+    assert.ok(twoEntries.text.indexOf('เหตุการณ์ล่าสุดจริง') < twoEntries.text.indexOf('เหตุการณ์เก่าสุด'));
+});
+
+test('swapTimelineOrder preserves hidden entry positions during Tier B moves and unhiding', () => {
+    const mems = [
+        { id: 'm1', start: 0, end: 19, time: { elapsed: '+1d', date: 'วัน 1', entry: 'A' } },
+        { id: 'm2', start: 20, end: 39, time: { elapsed: '+1d', date: 'วัน 2', entry: 'B' } },
+        { id: 'm3', start: 40, end: 59, time: { elapsed: '+1d', date: 'วัน 3', entry: 'C' } },
+        { id: 'm4', start: 60, end: 79, time: { elapsed: '+1d', date: 'วัน 4', entry: 'D' } },
+    ];
+    const initialOrder = ['m1', 'm2', 'm3', 'm4'];
+    // Hide m2, swap visible m3 and m4
+    const afterSwapTail = swapTimelineOrder(initialOrder, ['m1', 'm3', 'm4'], 'm3', 'm4');
+    assert.deepEqual(afterSwapTail, ['m1', 'm2', 'm4', 'm3']);
+    // Swap visible m1 and m4 across hidden m2
+    const afterSwapAcross = swapTimelineOrder(afterSwapTail, ['m1', 'm4', 'm3'], 'm1', 'm4');
+    assert.deepEqual(afterSwapAcross, ['m4', 'm2', 'm1', 'm3']);
+    // After unhiding m2, it stays at slot 1 (never pushed to the tail)
+    const unhidden = foldTimeline(mems, { customOrderEnabled: true, order: afterSwapAcross });
+    assert.deepEqual(unhidden.entries.map(e => e.id), ['m4', 'm2', 'm1', 'm3']);
+    assert.equal(unhidden.entries[1].id, 'm2');
+});
+
+test('parseSeedLines and applySeedLines preserve nested and unbalanced bracket dates when only text is edited', () => {
+    assert.deepEqual(
+        parseSeedLines('[ยุค [ก่อนประวัติศาสตร์]] พบจารึกใหม่'),
+        [{ date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกใหม่' }],
+    );
+    assert.deepEqual(
+        parseSeedLines('[ปี 1] พบ [ดาบโบราณ] ในถ้ำ'),
+        [{ date: 'ปี 1', text: 'พบ [ดาบโบราณ] ในถ้ำ' }],
+    );
+
+    const prev = [
+        { id: 's_nested', date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกเก่า', pinned: true },
+        { id: 's_unbal', date: 'ปี 1] บทนำ', text: 'เริ่มเรื่อง', pinned: true },
+    ];
+    let created = 0;
+    const editedRaw = prev.map(formatSeedLine).join('\n')
+        .replace('พบจารึกเก่า', 'พบจารึกใหม่')
+        .replace('เริ่มเรื่อง', 'เริ่มเรื่องบทใหม่');
+    const edited = applySeedLines(
+        prev,
+        editedRaw,
+        { replace: true, makeId: () => `new_${++created}` },
+    );
+    assert.equal(edited.length, 2);
+    assert.deepEqual(edited[0], { id: 'new_1', date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกใหม่', pinned: false });
+    assert.deepEqual(edited[1], { id: 'new_2', date: 'ปี 1] บทนำ', text: 'เริ่มเรื่องบทใหม่', pinned: false });
+});
+
+test('swapTimelineOrder keeps newly added hidden entry in natural slot when swapping around it', () => {
+    const mems = [
+        { id: 'A', start: 0, end: 19, time: { elapsed: '+1d', date: 'วัน 1', entry: 'A' } },
+        { id: 'B', start: 20, end: 39, time: { elapsed: '+1d', date: 'วัน 2', entry: 'B' } },
+        { id: 'C', start: 40, end: 59, time: { elapsed: '+1d', date: 'วัน 3', entry: 'C' } },
+        { id: 'D', start: 60, end: 79, time: { elapsed: '+1d', date: 'วัน 4', entry: 'D' } },
+    ];
+    // Order saved when only A, B existed; later C and D were added and C was hidden
+    const allIds = foldTimeline(mems).chronologicalEntries.map(e => e.id);
+    assert.deepEqual(allIds, ['A', 'B', 'C', 'D']);
+    const nextOrder = swapTimelineOrder(['A', 'B'], allIds, 'D', 'B');
+    assert.deepEqual(nextOrder, ['A', 'D', 'C', 'B']);
+    const unhidden = foldTimeline(mems, { customOrderEnabled: true, order: nextOrder });
+    assert.deepEqual(unhidden.entries.map(e => e.id), ['A', 'D', 'C', 'B']);
+});
+
+test('buildTimelinePrompt switches header to custom user order in both budgeted and sendAll modes when Tier B is active', () => {
+    const mems = [
+        { id: 'm1', start: 0, end: 19, time: { elapsed: '+1d', date: 'วัน 1', entry: 'เหตุการณ์แรก' } },
+        { id: 'm2', start: 20, end: 39, time: { elapsed: '+1d', date: 'วัน 2', entry: 'เหตุการณ์สอง' } },
+        { id: 'm3', start: 40, end: 59, time: { elapsed: '+1d', date: 'วัน 3', entry: 'เหตุการณ์สาม' } },
+    ];
+    const customHead = "[Timeline (custom user order; follow each entry's [Y# D#] and date tags for actual chronology)]";
+    const chronoHead = '[Timeline (chronological; newer entries reflect later events)]';
+
+    const custom = foldTimeline(mems, { customOrderEnabled: true, order: ['m3', 'm2', 'm1'] });
+    const cBudget = buildTimelinePrompt(custom, { tokenBudget: 500, sendAll: false });
+    const cAll = buildTimelinePrompt(custom, { sendAll: true });
+    assert.ok(cBudget.text.includes(customHead));
+    assert.ok(!cBudget.text.includes('chronological; newer entries reflect later events'));
+    assert.ok(cAll.text.includes(customHead));
+    assert.ok(!cAll.text.includes('chronological; newer entries reflect later events'));
+
+    const normal = foldTimeline(mems, { customOrderEnabled: false, order: ['m3', 'm2', 'm1'] });
+    const nBudget = buildTimelinePrompt(normal, { tokenBudget: 500, sendAll: false });
+    const nAll = buildTimelinePrompt(normal, { sendAll: true });
+    assert.ok(nBudget.text.includes(chronoHead));
+    assert.ok(nAll.text.includes(chronoHead));
+});
+
+test('formatSeedLine and parseSeedLines disambiguate undated bracket/pipe text from dated seed entries', () => {
+    const prev = [
+        { id: 's1', date: '', text: '[Day 1] Gate opens', pinned: false },
+        { id: 's2', date: 'Day 1', text: 'Gate opens', pinned: true },
+    ];
+    assert.equal(formatSeedLine(prev[0]), '[] [Day 1] Gate opens');
+    assert.equal(formatSeedLine(prev[1]), '[Day 1] Gate opens');
+    assert.equal(formatSeedLine({ date: '', text: 'เหตุการณ์ทั่วไป' }), 'เหตุการณ์ทั่วไป');
+
+    // Deleting line 1 must keep s2 (with its ID and pin), not match s1
+    let created = 0;
+    const keepDated = applySeedLines(prev, formatSeedLine(prev[1]), { replace: true, makeId: () => `new_${++created}` });
+    assert.equal(created, 0);
+    assert.deepEqual(keepDated, [prev[1]]);
+
+    // Deleting line 2 must keep s1 (with its ID and unpinned state)
+    const keepUndated = applySeedLines(prev, formatSeedLine(prev[0]), { replace: true, makeId: () => `new_${++created}` });
+    assert.equal(created, 0);
+    assert.deepEqual(keepUndated, [prev[0]]);
+
+    // Editing undated []-prefixed line keeps date empty and preserves bracketed text
+    assert.deepEqual(parseSeedLines('[] [Day 1] Gate closes'), [{ date: '', text: '[Day 1] Gate closes' }]);
+    assert.deepEqual(parseSeedLines('[] 1. First rule'), [{ date: '', text: '1. First rule' }]);
+    assert.deepEqual(parseSeedLines('- [] [Day 1] Gate closes'), [{ date: '', text: '[Day 1] Gate closes' }]);
+
+    // Pipe collision disambiguation
+    const piped = [
+        { id: 'p1', date: '', text: 'Day 1 | Gate opens', pinned: false },
+        { id: 'p2', date: 'Day 1', text: 'Gate opens', pinned: true },
+    ];
+    assert.equal(formatSeedLine(piped[0]), '[] Day 1 | Gate opens');
+    assert.deepEqual(applySeedLines(piped, formatSeedLine(piped[1]), { replace: true, makeId: () => `new_${++created}` }), [piped[1]]);
+    assert.deepEqual(applySeedLines(piped, formatSeedLine(piped[0]), { replace: true, makeId: () => `new_${++created}` }), [piped[0]]);
+    assert.equal(created, 0);
+});
+
+test('formatSeedLine and parseSeedLines escape brackets and backslashes for lossless cross-chat round-trips', () => {
+    const closeBracket = { date: 'Day 1] Prologue', text: 'Gate opens' };
+    assert.equal(formatSeedLine(closeBracket), '[Day 1\\] Prologue] Gate opens');
+    assert.deepEqual(parseSeedLines(formatSeedLine(closeBracket)), [closeBracket]);
+
+    const cases = [
+        { date: 'Day 1 [Prologue', text: 'Gate opens' },
+        { date: 'Path\\A\\]', text: 'Move' },
+        { date: 'End\\', text: 'Done' },
+    ];
+    for (const c of cases) {
+        assert.deepEqual(parseSeedLines(formatSeedLine(c)), [c]);
+    }
+
+    // Collision resistance between `a] b` / `c` and `a` / `b] c`
+    const pair = [
+        { id: 'c1', date: 'a] b', text: 'c', pinned: false },
+        { id: 'c2', date: 'a', text: 'b] c', pinned: true },
+    ];
+    assert.equal(formatSeedLine(pair[0]), '[a\\] b] c');
+    assert.equal(formatSeedLine(pair[1]), '[a] b] c');
+    let created = 0;
+    assert.deepEqual(applySeedLines(pair, formatSeedLine(pair[1]), { replace: true, makeId: () => `new_${++created}` }), [pair[1]]);
+    assert.deepEqual(applySeedLines(pair, formatSeedLine(pair[0]), { replace: true, makeId: () => `new_${++created}` }), [pair[0]]);
+    assert.equal(created, 0);
+
+    // Normal dates stay clean without backslashes
+    assert.equal(formatSeedLine({ date: 'Day 1', text: 'Start' }), '[Day 1] Start');
+    assert.equal(formatSeedLine({ date: 'ปี 1 ฤดูใบไม้ผลิ', text: 'ออกเดินทาง' }), '[ปี 1 ฤดูใบไม้ผลิ] ออกเดินทาง');
+});
+
+test('applySeedLines does not let another entry date with ] hijack edited seed text', () => {
+    const prev = [
+        { id: 's1', date: 'Day 1] Prologue', text: 'Intro', pinned: true },
+        { id: 's2', date: 'Day 1', text: 'Prologue] Watch begins', pinned: true },
+    ];
+    const loaded = prev.map(formatSeedLine).join('\n');
+    let created = 0;
+
+    // Edit only `begins` -> `ends` on s2
+    const editSecond = applySeedLines(
+        prev,
+        loaded.replace('Watch begins', 'Watch ends'),
+        { replace: true, makeId: () => `new_${++created}` },
+    );
+    assert.equal(editSecond.length, 2);
+    assert.deepEqual(editSecond[0], { id: 's1', date: 'Day 1] Prologue', text: 'Intro', pinned: true });
+    assert.deepEqual(editSecond[1], { id: 'new_1', date: 'Day 1', text: 'Prologue] Watch ends', pinned: false });
+
+    // Edit only `Intro` -> `Intro 2` on s1
+    const editFirst = applySeedLines(
+        prev,
+        loaded.replace('Intro', 'Intro 2'),
+        { replace: true, makeId: () => `new_${++created}` },
+    );
+    assert.equal(editFirst.length, 2);
+    assert.deepEqual(editFirst[0], { id: 'new_2', date: 'Day 1] Prologue', text: 'Intro 2', pinned: false });
+    assert.deepEqual(editFirst[1], { id: 's2', date: 'Day 1', text: 'Prologue] Watch begins', pinned: true });
+});
+
+
+
+
