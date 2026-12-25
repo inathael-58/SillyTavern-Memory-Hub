@@ -916,8 +916,15 @@ export function createTimeline({
                 const folded = timelineState(st);
                 const byId = new Map(folded.entries.map(x => [x.id, x]));
                 ensureSeedIds(te);
+                const rows = [...panelEl.querySelectorAll('.mh_tl_bedit_row')];
+                const emptyRow = rows.find(r => !String(r.querySelector('.mh_tl_bedit_text')?.value ?? '').trim());
+                if (emptyRow) {
+                    emptyRow.querySelector('.mh_tl_bedit_text')?.focus();
+                    toast.warn('กรุณาใส่รายละเอียดเหตุการณ์ (หากต้องการซ่อน/ลบให้ใช้ปุ่ม ซ่อน / ลบ)');
+                    return;
+                }
                 let count = 0;
-                for (const row of panelEl.querySelectorAll('.mh_tl_bedit_row')) {
+                for (const row of rows) {
                     const id = row.dataset.id;
                     const kind = row.dataset.kind;
                     const orig = byId.get(id);
@@ -929,7 +936,7 @@ export function createTimeline({
                         const prev = te.overrides?.[id] ?? {};
                         const next = { ...prev };
                         let touched = false;
-                        if (orig && text !== orig.text) {
+                        if (orig && text && text !== orig.text) {
                             next.text = safeSlice(text, 220);
                             touched = true;
                         }
@@ -1037,7 +1044,8 @@ export function createTimeline({
                 const { folded } = getFilteredEntries(st);
                 const lines = folded.entries
                     .filter(x => selectedIds.has(x.id))
-                    .map(x => (x.date ? `[${x.date}] ${x.text}` : x.text));
+                    .map(formatSeedLine)
+                    .filter(Boolean);
                 const ok = await copyText(lines.join('\n'));
                 if (ok) toast.ok(`คัดลอก ${lines.length} รายการแล้ว`);
                 else toast.warn('คัดลอกไม่สำเร็จ กรุณาใช้เบราว์เซอร์ที่รองรับ clipboard');
@@ -1220,6 +1228,11 @@ export function createTimeline({
                 const text = String(itemEl.querySelector('.mh_tl_etext')?.value ?? '').trim();
                 const date = String(dateInput?.value ?? '').trim();
                 const origDate = String(dateInput?.defaultValue ?? '').trim();
+                if (!text) {
+                    itemEl.querySelector('.mh_tl_etext')?.focus();
+                    toast.warn('กรุณาใส่รายละเอียดเหตุการณ์ (หากต้องการซ่อน/ลบให้ใช้ไอคอนถังขยะ)');
+                    return;
+                }
                 if (kind === 'auto') {
                     const deltaRaw = String(itemEl.querySelector('.mh_tl_edelta')?.value ?? '').trim();
                     const delta = deltaRaw === '' ? NaN : Number(deltaRaw);
