@@ -1633,29 +1633,45 @@ export function pruneTimelineEdits(edits, liveMemIds) {
 }
 
 /**
- * Extracts a leading `[date] text` pair respecting nested `[...]` inside `date`.
- * Stops at the matching closing `]` for the opening bracket at index 0.
+ * Extracts a leading `[date] text` pair respecting escaped `\\`, `\[`, `\]`
+ * as well as unescaped balanced nested `[...]` inside `date`.
  */
 function extractBracketDate(line) {
     if (!line.startsWith('[')) return null;
-    let depth = 0;
-    for (let i = 0; i < line.length; i++) {
+    let depth = 1;
+    let buf = '';
+    for (let i = 1; i < line.length; i++) {
         const ch = line[i];
-        if (ch === '[') depth++;
-        else if (ch === ']') {
+        if (ch === '\\' && i + 1 < line.length) {
+            const next = line[i + 1];
+            if (next === '\\' || next === '[' || next === ']') {
+                buf += next;
+                i++;
+                continue;
+            }
+        }
+        if (ch === '[') {
+            depth++;
+            buf += ch;
+        } else if (ch === ']') {
             depth--;
             if (depth === 0) {
-                const date = line.slice(1, i).trim();
+                const date = buf.trim();
                 const text = line.slice(i + 1).trim();
                 if (date.length >= 1 && date.length <= 120 && text.length > 0) {
                     return { date: safeSlice(date, 120), text: safeSlice(text, 220) };
                 }
                 return null;
             }
+            buf += ch;
+        } else {
+            buf += ch;
         }
     }
     return null;
 }
+
+const escapeSeedDate = date => String(date).replace(/([\\[\]])/g, '\\$1');
 
 const needsUndatedSeedPrefix = text => (
     text.startsWith('[')
@@ -1665,7 +1681,7 @@ const needsUndatedSeedPrefix = text => (
 
 /**
  * Parses user-pasted multi-line timeline text into `{ date, text }` entries.
- * Supports `[] text` (explicit undated), `[date] text` (including nested brackets in `date`),
+ * Supports `[] text` (explicit undated), `[date] text` (including escaped or nested brackets in `date`),
  * `date | text`, and plain/bulleted lines.
  */
 export function parseSeedLines(rawText) {
@@ -1699,14 +1715,15 @@ export function parseSeedLines(rawText) {
 }
 
 /**
- * Formats a seed entry for textarea round-tripping: `[date] text` when dated,
- * `[] text` when undated and `text` could be misparsed as dated/bulleted, else `text`.
+ * Formats a seed entry for textarea round-tripping: `[date] text` when dated
+ * (escaping `\`, `[`, `]` in `date`), `[] text` when undated and `text` could be
+ * misparsed as dated/bulleted, else `text`.
  */
 export function formatSeedLine(entry) {
     const text = String(entry?.text ?? '').trim();
     if (!text) return '';
     const date = String(entry?.date ?? '').trim();
-    if (date) return `[${date}] ${text}`;
+    if (date) return `[${escapeSeedDate(date)}] ${text}`;
     return needsUndatedSeedPrefix(text) ? `[] ${text}` : text;
 }
 

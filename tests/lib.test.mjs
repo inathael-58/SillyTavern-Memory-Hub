@@ -1376,6 +1376,37 @@ test('formatSeedLine and parseSeedLines disambiguate undated bracket/pipe text f
     assert.equal(created, 0);
 });
 
+test('formatSeedLine and parseSeedLines escape brackets and backslashes for lossless cross-chat round-trips', () => {
+    const closeBracket = { date: 'Day 1] Prologue', text: 'Gate opens' };
+    assert.equal(formatSeedLine(closeBracket), '[Day 1\\] Prologue] Gate opens');
+    assert.deepEqual(parseSeedLines(formatSeedLine(closeBracket)), [closeBracket]);
+
+    const cases = [
+        { date: 'Day 1 [Prologue', text: 'Gate opens' },
+        { date: 'Path\\A\\]', text: 'Move' },
+        { date: 'End\\', text: 'Done' },
+    ];
+    for (const c of cases) {
+        assert.deepEqual(parseSeedLines(formatSeedLine(c)), [c]);
+    }
+
+    // Collision resistance between `a] b` / `c` and `a` / `b] c`
+    const pair = [
+        { id: 'c1', date: 'a] b', text: 'c', pinned: false },
+        { id: 'c2', date: 'a', text: 'b] c', pinned: true },
+    ];
+    assert.equal(formatSeedLine(pair[0]), '[a\\] b] c');
+    assert.equal(formatSeedLine(pair[1]), '[a] b] c');
+    let created = 0;
+    assert.deepEqual(applySeedLines(pair, formatSeedLine(pair[1]), { replace: true, makeId: () => `new_${++created}` }), [pair[1]]);
+    assert.deepEqual(applySeedLines(pair, formatSeedLine(pair[0]), { replace: true, makeId: () => `new_${++created}` }), [pair[0]]);
+    assert.equal(created, 0);
+
+    // Normal dates stay clean without backslashes
+    assert.equal(formatSeedLine({ date: 'Day 1', text: 'Start' }), '[Day 1] Start');
+    assert.equal(formatSeedLine({ date: 'ปี 1 ฤดูใบไม้ผลิ', text: 'ออกเดินทาง' }), '[ปี 1 ฤดูใบไม้ผลิ] ออกเดินทาง');
+});
+
 
 
 
