@@ -220,6 +220,7 @@ export function createTimeline({
         let anchoringId = null;
         let bulkMode = false;
         const selectedIds = new Set();
+        const bulkDrafts = new Map(); // id -> { date?: string, text?: string, delta?: string }
         const collapsedYears = new Set();
         let initializedYears = false;
         let renderSeq = 0;
@@ -239,6 +240,22 @@ export function createTimeline({
         const orderBtn = root.querySelector('.mh_tl_order_btn');
         const bfBtn = root.querySelector('.mh_tl_backfill_btn');
 
+        const captureBulkDrafts = () => {
+            if (panelMode !== 'bulk-edit') return;
+            for (const row of panelEl.querySelectorAll('.mh_tl_bedit_row')) {
+                const id = row.dataset.id;
+                if (!id) continue;
+                const dateEl = row.querySelector('.mh_tl_bedit_date');
+                const textEl = row.querySelector('.mh_tl_bedit_text');
+                const deltaEl = row.querySelector('.mh_tl_bedit_delta');
+                bulkDrafts.set(id, {
+                    ...(dateEl ? { date: dateEl.value } : {}),
+                    ...(textEl ? { text: textEl.value } : {}),
+                    ...(deltaEl ? { delta: deltaEl.value } : {}),
+                });
+            }
+        };
+
         const ensureSeedIds = te => {
             if (!Array.isArray(te.seed?.entries)) return;
             te.seed.entries.forEach((se, idx) => {
@@ -246,11 +263,11 @@ export function createTimeline({
             });
         };
 
-        const initialOrderIds = st => {
+        const allOrderIds = st => {
             const edits = effectiveTimelineEdits(st);
             const ovs = edits.overrides;
             const hasHidden = ovs && Object.values(ovs).some(v => v?.hidden);
-            if (!hasHidden) return timelineState(st).entries.map(x => x.id);
+            if (!hasHidden) return timelineState(st).chronologicalEntries.map(x => x.id);
             const unhidden = {};
             for (const [k, v] of Object.entries(ovs)) {
                 if (!v?.hidden) { unhidden[k] = v; continue; }
@@ -355,15 +372,16 @@ export function createTimeline({
             </div>`;
             }
             const items = rows.map(e => {
+                const draft = bulkDrafts.get(e.id);
                 const srcTag = e.kind === 'seed' ? 'ตั้งต้น' : e.kind === 'manual' ? 'เพิ่มเอง' : (e.end >= 0 ? `#${e.start}–#${e.end}` : 'จากแชทก่อน');
                 const tag = e.kind === 'seed' && e.atDays == null ? 'ก่อนเริ่มบันทึก' : `ปี ${e.yearNum} · วันที่ ${e.dayNum}`;
                 return `<div class="mh_tl_bedit_row" data-id="${esc(e.id)}" data-kind="${esc(e.kind)}">
                   <div class="mh_tl_bedit_head"><span class="mh_tl_badge">${esc(tag)}</span> <span class="mh_tl_src">${esc(srcTag)}</span></div>
                   <div class="mh_tl_grid2">
-                    <label><span>วันที่ในเรื่อง</span><input type="text" class="text_pole mh_tl_bedit_date" value="${esc(e.date ?? '')}"></label>
-                    ${e.kind === 'auto' ? `<label><span>เวลาผ่านไป (วัน)</span><input type="number" step="0.25" min="0" class="text_pole mh_tl_bedit_delta" value="${Number(e.deltaDays) || 0}"></label>` : '<div></div>'}
+                    <label><span>วันที่ในเรื่อง</span><input type="text" class="text_pole mh_tl_bedit_date" data-orig-date="${esc(e.date ?? '')}" value="${esc(draft?.date ?? e.date ?? '')}"></label>
+                    ${e.kind === 'auto' ? `<label><span>เวลาผ่านไป (วัน)</span><input type="number" step="0.25" min="0" class="text_pole mh_tl_bedit_delta" value="${esc(draft?.delta ?? String(Number(e.deltaDays) || 0))}"></label>` : '<div></div>'}
                   </div>
-                  <label><span>เหตุการณ์</span><input type="text" class="text_pole mh_tl_bedit_text" value="${esc(e.text)}"></label>
+                  <label><span>เหตุการณ์</span><input type="text" class="text_pole mh_tl_bedit_text" value="${esc(draft?.text ?? e.text)}"></label>
                 </div>`;
             }).join('');
             return `<div class="mh_card mh_tl_form">
@@ -450,6 +468,7 @@ export function createTimeline({
         };
 
         const draw = () => {
+            captureBulkDrafts();
             const seq = ++renderSeq;
             const st = state();
             if (!st) return;
@@ -477,6 +496,7 @@ export function createTimeline({
             const folded = timelineState(st);
             const liveIds = new Set(folded.entries.map(e => e.id));
             for (const sid of [...selectedIds]) if (!liveIds.has(sid)) selectedIds.delete(sid);
+            for (const did of [...bulkDrafts.keys()]) if (!liveIds.has(did)) bulkDrafts.delete(did);
 
             const cal = folded.calendar;
             const customCal = cal.daysPerMonth !== DEFAULT_CALENDAR.daysPerMonth || cal.daysPerYear !== DEFAULT_CALENDAR.daysPerYear;
@@ -706,6 +726,19 @@ export function createTimeline({
         draw();
         root.querySelector('.mh_search').addEventListener('input', e => { filterText = e.target.value; shown = TL_PAGE; draw(); });
         root.querySelector('.mh_tl_filter').addEventListener('change', e => { filterKind = e.target.value; shown = TL_PAGE; draw(); });
+        panelEl.addEventListener('input', e => {
+            if (panelMode !== 'bulk-edit') return;
+            const row = e.target instanceof Element ? e.target.closest('.mh_tl_bedit_row') : null;
+            if (!row?.dataset.id) return;
+            const dateEl = row.querySelector('.mh_tl_bedit_date');
+            const textEl = row.querySelector('.mh_tl_bedit_text');
+            const deltaEl = row.querySelector('.mh_tl_bedit_delta');
+            bulkDrafts.set(row.dataset.id, {
+                ...(dateEl ? { date: dateEl.value } : {}),
+                ...(textEl ? { text: textEl.value } : {}),
+                ...(deltaEl ? { delta: deltaEl.value } : {}),
+            });
+        });
 
         root.addEventListener('change', async e => {
             const t = e.target;
@@ -766,11 +799,13 @@ export function createTimeline({
                 return;
             }
             if (t.closest('.mh_tl_seed_btn')) {
+                if (panelMode === 'bulk-edit') bulkDrafts.clear();
                 panelMode = panelMode === 'seed' ? '' : 'seed';
                 draw();
                 return;
             }
             if (t.closest('.mh_tl_add_btn')) {
+                if (panelMode === 'bulk-edit') bulkDrafts.clear();
                 panelMode = panelMode === 'add' ? '' : 'add';
                 draw();
                 return;
@@ -779,6 +814,7 @@ export function createTimeline({
                 bulkMode = !bulkMode;
                 if (!bulkMode) {
                     selectedIds.clear();
+                    bulkDrafts.clear();
                     if (panelMode === 'bulk-edit') panelMode = '';
                 }
                 draw();
@@ -803,7 +839,7 @@ export function createTimeline({
                 if (!ok) return;
                 ensureSeedIds(te);
                 if (!Array.isArray(te.order) || !te.order.length) {
-                    te.order = initialOrderIds(st);
+                    te.order = allOrderIds(st);
                 }
                 te.customOrderEnabled = true;
                 saveState(); refreshUi(); draw();
@@ -815,6 +851,7 @@ export function createTimeline({
                 return;
             }
             if (t.closest('.mh_tl_panel_cancel')) {
+                if (panelMode === 'bulk-edit') bulkDrafts.clear();
                 panelMode = '';
                 draw();
                 return;
@@ -889,7 +926,7 @@ export function createTimeline({
                     const dateInput = row.querySelector('.mh_tl_bedit_date');
                     const text = String(row.querySelector('.mh_tl_bedit_text')?.value ?? '').trim();
                     const date = String(dateInput?.value ?? '').trim();
-                    const origDate = String(dateInput?.defaultValue ?? orig?.date ?? '').trim();
+                    const origDate = String(dateInput?.dataset.origDate ?? orig?.date ?? '').trim();
                     if (kind === 'auto') {
                         const prev = te.overrides?.[id] ?? {};
                         const next = { ...prev };
@@ -937,6 +974,7 @@ export function createTimeline({
                         }
                     }
                 }
+                bulkDrafts.clear();
                 panelMode = '';
                 saveState(); refreshUi(); draw();
                 toast.ok(`บันทึกการแก้ไข ${count} รายการแล้ว`);
@@ -950,6 +988,7 @@ export function createTimeline({
             }
             if (t.closest('.mh_tl_bulk_none')) {
                 selectedIds.clear();
+                bulkDrafts.clear();
                 if (panelMode === 'bulk-edit') panelMode = '';
                 draw();
                 return;
@@ -983,7 +1022,12 @@ export function createTimeline({
             }
             if (t.closest('.mh_tl_bulk_edit')) {
                 if (!selectedIds.size) return;
-                panelMode = panelMode === 'bulk-edit' ? '' : 'bulk-edit';
+                if (panelMode === 'bulk-edit') {
+                    bulkDrafts.clear();
+                    panelMode = '';
+                } else {
+                    panelMode = 'bulk-edit';
+                }
                 draw();
                 return;
             }
@@ -1034,6 +1078,7 @@ export function createTimeline({
                     te.order = te.order.filter(id => !delPerm.has(id));
                 }
                 selectedIds.clear();
+                bulkDrafts.clear();
                 if (panelMode === 'bulk-edit') panelMode = '';
                 saveState(); refreshUi(); draw();
                 toast.ok(`จัดการ ${chosen.length} รายการแล้ว`);
@@ -1106,12 +1151,11 @@ export function createTimeline({
                 const dir = moveBtn.classList.contains('mh_tl_up') ? -1 : 1;
                 if (te.customOrderEnabled === true) {
                     ensureSeedIds(te);
-                    const { folded, filtered } = getFilteredEntries(st);
+                    const { filtered } = getFilteredEntries(st);
                     const fPos = filtered.findIndex(x => x.id === id);
                     const neighbor = filtered[fPos + dir];
                     if (fPos >= 0 && neighbor) {
-                        const baseOrder = Array.isArray(te.order) && te.order.length ? te.order : initialOrderIds(st);
-                        const nextOrder = swapTimelineOrder(baseOrder, folded.entries.map(x => x.id), id, neighbor.id);
+                        const nextOrder = swapTimelineOrder(te.order, allOrderIds(st), id, neighbor.id);
                         if (nextOrder) {
                             te.order = nextOrder;
                             saveState(); refreshUi(); draw();

@@ -1275,4 +1275,70 @@ test('swapTimelineOrder preserves hidden entry positions during Tier B moves and
     assert.equal(unhidden.entries[1].id, 'm2');
 });
 
+test('parseSeedLines and applySeedLines preserve nested and unbalanced bracket dates when only text is edited', () => {
+    assert.deepEqual(
+        parseSeedLines('[ยุค [ก่อนประวัติศาสตร์]] พบจารึกใหม่'),
+        [{ date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกใหม่' }],
+    );
+    assert.deepEqual(
+        parseSeedLines('[ปี 1] พบ [ดาบโบราณ] ในถ้ำ'),
+        [{ date: 'ปี 1', text: 'พบ [ดาบโบราณ] ในถ้ำ' }],
+    );
+
+    const prev = [
+        { id: 's_nested', date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกเก่า', pinned: true },
+        { id: 's_unbal', date: 'ปี 1] บทนำ', text: 'เริ่มเรื่อง', pinned: true },
+    ];
+    let created = 0;
+    const edited = applySeedLines(
+        prev,
+        '[ยุค [ก่อนประวัติศาสตร์]] พบจารึกใหม่\n[ปี 1] บทนำ] เริ่มเรื่องบทใหม่',
+        { replace: true, makeId: () => `new_${++created}` },
+    );
+    assert.equal(edited.length, 2);
+    assert.deepEqual(edited[0], { id: 'new_1', date: 'ยุค [ก่อนประวัติศาสตร์]', text: 'พบจารึกใหม่', pinned: false });
+    assert.deepEqual(edited[1], { id: 'new_2', date: 'ปี 1] บทนำ', text: 'เริ่มเรื่องบทใหม่', pinned: false });
+});
+
+test('swapTimelineOrder keeps newly added hidden entry in natural slot when swapping around it', () => {
+    const mems = [
+        { id: 'A', start: 0, end: 19, time: { elapsed: '+1d', date: 'วัน 1', entry: 'A' } },
+        { id: 'B', start: 20, end: 39, time: { elapsed: '+1d', date: 'วัน 2', entry: 'B' } },
+        { id: 'C', start: 40, end: 59, time: { elapsed: '+1d', date: 'วัน 3', entry: 'C' } },
+        { id: 'D', start: 60, end: 79, time: { elapsed: '+1d', date: 'วัน 4', entry: 'D' } },
+    ];
+    // Order saved when only A, B existed; later C and D were added and C was hidden
+    const allIds = foldTimeline(mems).chronologicalEntries.map(e => e.id);
+    assert.deepEqual(allIds, ['A', 'B', 'C', 'D']);
+    const nextOrder = swapTimelineOrder(['A', 'B'], allIds, 'D', 'B');
+    assert.deepEqual(nextOrder, ['A', 'D', 'C', 'B']);
+    const unhidden = foldTimeline(mems, { customOrderEnabled: true, order: nextOrder });
+    assert.deepEqual(unhidden.entries.map(e => e.id), ['A', 'D', 'C', 'B']);
+});
+
+test('buildTimelinePrompt switches header to custom user order in both budgeted and sendAll modes when Tier B is active', () => {
+    const mems = [
+        { id: 'm1', start: 0, end: 19, time: { elapsed: '+1d', date: 'วัน 1', entry: 'เหตุการณ์แรก' } },
+        { id: 'm2', start: 20, end: 39, time: { elapsed: '+1d', date: 'วัน 2', entry: 'เหตุการณ์สอง' } },
+        { id: 'm3', start: 40, end: 59, time: { elapsed: '+1d', date: 'วัน 3', entry: 'เหตุการณ์สาม' } },
+    ];
+    const customHead = "[Timeline (custom user order; follow each entry's [Y# D#] and date tags for actual chronology)]";
+    const chronoHead = '[Timeline (chronological; newer entries reflect later events)]';
+
+    const custom = foldTimeline(mems, { customOrderEnabled: true, order: ['m3', 'm2', 'm1'] });
+    const cBudget = buildTimelinePrompt(custom, { tokenBudget: 500, sendAll: false });
+    const cAll = buildTimelinePrompt(custom, { sendAll: true });
+    assert.ok(cBudget.text.includes(customHead));
+    assert.ok(!cBudget.text.includes('chronological; newer entries reflect later events'));
+    assert.ok(cAll.text.includes(customHead));
+    assert.ok(!cAll.text.includes('chronological; newer entries reflect later events'));
+
+    const normal = foldTimeline(mems, { customOrderEnabled: false, order: ['m3', 'm2', 'm1'] });
+    const nBudget = buildTimelinePrompt(normal, { tokenBudget: 500, sendAll: false });
+    const nAll = buildTimelinePrompt(normal, { sendAll: true });
+    assert.ok(nBudget.text.includes(chronoHead));
+    assert.ok(nAll.text.includes(chronoHead));
+});
+
+
 

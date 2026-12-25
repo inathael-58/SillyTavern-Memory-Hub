@@ -1414,6 +1414,7 @@ export function foldTimeline(memories, edits = {}) {
         hasData,
         entries: finalEntries,
         chronologicalEntries: entries,
+        customOrder: edits?.customOrderEnabled === true,
         byMem,
     };
 }
@@ -1450,7 +1451,15 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
         return { text: header, sentIds: [], omitted: 0, pinnedCount: 0, recalledIds: [], header };
     }
 
-    const sectionHead = '[Timeline (chronological; newer entries reflect later events)]';
+    const chrono = Array.isArray(folded.chronologicalEntries) && folded.chronologicalEntries.length === entries.length
+        ? folded.chronologicalEntries
+        : entries;
+    const isCustomOrder = Boolean(folded.customOrder)
+        || entries.some((e, i) => e.id !== chrono[i]?.id);
+    const sectionHead = isCustomOrder
+        ? "[Timeline (custom user order; follow each entry's [Y# D#] and date tags for actual chronology)]"
+        : '[Timeline (chronological; newer entries reflect later events)]';
+
     if (sendAll) {
         let pinnedCount = 0;
         const sentIds = [];
@@ -1469,10 +1478,6 @@ export function buildTimelinePrompt(folded, { query = '', maxChars = 1600, maxRe
             header,
         };
     }
-
-    const chrono = Array.isArray(folded.chronologicalEntries) && folded.chronologicalEntries.length === entries.length
-        ? folded.chronologicalEntries
-        : entries;
 
     const useTokens = tokenBudget > 0;
     const estimateStr = s => (useTokens ? Math.ceil(s.length / 2.2) : s.length);
@@ -1628,17 +1633,43 @@ export function pruneTimelineEdits(edits, liveMemIds) {
 }
 
 /**
+ * Extracts a leading `[date] text` pair respecting nested `[...]` inside `date`.
+ * Stops at the matching closing `]` for the opening bracket at index 0.
+ */
+function extractBracketDate(line) {
+    if (!line.startsWith('[')) return null;
+    let depth = 0;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '[') depth++;
+        else if (ch === ']') {
+            depth--;
+            if (depth === 0) {
+                const date = line.slice(1, i).trim();
+                const text = line.slice(i + 1).trim();
+                if (date.length >= 1 && date.length <= 120 && text.length > 0) {
+                    return { date: safeSlice(date, 120), text: safeSlice(text, 220) };
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+/**
  * Parses user-pasted multi-line timeline text into `{ date, text }` entries.
- * Supports `[date] text`, `date | text`, and plain/bulleted lines.
+ * Supports `[date] text` (including nested brackets in `date`), `date | text`, and plain/bulleted lines.
  */
 export function parseSeedLines(rawText) {
     const out = [];
     for (const rawLine of String(rawText ?? '').split(/\r?\n/)) {
         const line = rawLine.trim().replace(/^\s*(?:[-*•–—]|\d+[.)])\s*/, '').trim();
         if (!line) continue;
+        const bracketed = extractBracketDate(line);
         let m;
-        if ((m = /^\[([^\]]{1,120})\]\s*(.+)$/.exec(line))) {
-            out.push({ date: safeSlice(m[1].trim(), 120), text: safeSlice(m[2].trim(), 220) });
+        if (bracketed) {
+            out.push(bracketed);
         } else if ((m = /^([^|]{1,36})\s*\|\s*(.+)$/.exec(line))) {
             out.push({ date: m[1].trim(), text: safeSlice(m[2].trim(), 220) });
         } else {
@@ -1660,6 +1691,7 @@ export function formatSeedLine(entry) {
  * Applies textarea lines onto existing seed entries. When `replace` is true,
  * lines matching `formatSeedLine(prev)` are kept losslessly (preserving id,
  * date, text, and pinned state even with >36-char dates, brackets, or bullets).
+ * Known dates containing `[` or `]` are also matched when only the text is edited.
  */
 export function applySeedLines(prevEntries, rawText, { replace = false, makeId = () => '' } = {}) {
     const prev = (Array.isArray(prevEntries) ? prevEntries : []).map((x, idx) => ({
@@ -1673,6 +1705,8 @@ export function applySeedLines(prevEntries, rawText, { replace = false, makeId =
         const added = parseSeedLines(rawText).map(x => ({ id: makeId(), date: x.date, text: x.text, pinned: false }));
         return [...prev, ...added];
     }
+    const knownBracketDates = [...new Set(prev.map(p => p.date).filter(d => d && (d.includes('[') || d.includes(']'))))]
+        .sort((a, b) => b.length - a.length);
     const unused = [...prev];
     const next = [];
     for (const rawLine of String(rawText ?? '').split(/\r?\n/)) {
@@ -1684,7 +1718,19 @@ export function applySeedLines(prevEntries, rawText, { replace = false, makeId =
             next.push({ id: match.id, date: match.date, text: match.text, pinned: !!match.pinned });
             continue;
         }
-        for (const x of parseSeedLines(rawLine)) {
+        let parsedItems = null;
+        for (const d of knownBracketDates) {
+            const prefix = `[${d}] `;
+            if (trimmed.startsWith(prefix)) {
+                const rest = trimmed.slice(prefix.length).trim();
+                if (rest) {
+                    parsedItems = [{ date: safeSlice(d, 120), text: safeSlice(rest, 220) }];
+                    break;
+                }
+            }
+        }
+        if (!parsedItems) parsedItems = parseSeedLines(rawLine);
+        for (const x of parsedItems) {
             const matchIdx = unused.findIndex(p => p.date === x.date && p.text === x.text);
             if (matchIdx >= 0) {
                 const [match] = unused.splice(matchIdx, 1);
@@ -1700,9 +1746,9 @@ export function applySeedLines(prevEntries, rawText, { replace = false, makeId =
 /**
  * Swaps two visible entry IDs in a Tier B custom order array while keeping
  * hidden (non-visible) IDs at their existing slots and appending any newly
- * visible unindexed IDs at the end before swapping.
+ * added live entry IDs (including hidden ones) in natural order before swapping.
  */
-export function swapTimelineOrder(existingOrder, visibleIds, idA, idB) {
+export function swapTimelineOrder(existingOrder, allEntryIds, idA, idB) {
     const base = [];
     const seen = new Set();
     for (const id of Array.isArray(existingOrder) ? existingOrder : []) {
@@ -1711,7 +1757,7 @@ export function swapTimelineOrder(existingOrder, visibleIds, idA, idB) {
             base.push(id);
         }
     }
-    for (const id of Array.isArray(visibleIds) ? visibleIds : []) {
+    for (const id of Array.isArray(allEntryIds) ? allEntryIds : []) {
         if (typeof id === 'string' && id && !seen.has(id)) {
             seen.add(id);
             base.push(id);
